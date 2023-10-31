@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.18)
 project(snes9x-gtk VERSION 1.63)
 
 option(USE_SLANG "Build support for Vulkan output and .slangp shaders" ON)
+option(USE_X11 "Build support for X11" OFF)
 option(USE_XV "Build support for XVideo output" ON)
 option(USE_PORTAUDIO "Build PortAudio sound driver" ON)
 option(USE_ALSA "Build ALSA sound driver" ON)
@@ -42,6 +43,7 @@ set(INCLUDES ../apu/bapu ../ src)
 set(SOURCES)
 set(ARGS -Wall -Wno-unused-parameter -Wno-unused-variable)
 set(LIBS)
+set(LINKARGS)
 set(DEFINES)
 
 include(CheckIncludeFile)
@@ -60,22 +62,18 @@ endforeach()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(GTK REQUIRED gtkmm-3.0 gthread-2.0 libpng)
-pkg_check_modules(XRANDR REQUIRED xrandr)
-
-find_library(X11 X11 REQUIRED)
-find_library(XEXT Xext REQUIRED)
-list(APPEND ARGS ${SDL2_CFLAGS} ${GTK_CFLAGS} ${XRANDR_CFLAGS})
-list(APPEND LIBS ${X11} ${XEXT} ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} ${GTK_LIBRARIES} ${XRANDR_LIBRARIES})
+list(APPEND ARGS ${SDL2_CFLAGS} ${GTK_CFLAGS})
+list(APPEND LIBS ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} ${GTK_LIBRARIES})
+# pkg-config *_LIBRARIES are bare names; pass the -L search paths too (needed on macOS/Homebrew)
+list(APPEND LINKARGS ${GTK_LDFLAGS} ${SDL2_LDFLAGS})
 
 list(APPEND SOURCES src/gtk_display_driver_opengl.cpp
-                    ../common/video/opengl/glx_context.cpp
                     ../common/video/opengl/shaders/glsl.cpp
                     ../common/video/opengl/shaders/shader_helpers.cpp
                     ../common/video/vulkan/slang_helpers.cpp
                     ../common/video/vulkan/slang_helpers.hpp
                     ../common/video/vulkan/slang_preset_ini.cpp
                     ../common/video/vulkan/slang_preset_ini.hpp
-                    ../external/glad/src/glx.c
                     ../external/glad/src/egl.c
                     ../external/glad/src/gl.c
                     src/gtk_shader_parameters.cpp
@@ -151,6 +149,18 @@ list(APPEND SOURCES ../external/imgui/imgui.cpp
 ../external/imgui/imgui_widgets.cpp
 ../external/imgui/snes9x_imgui.cpp)
 list(APPEND INCLUDES ../external/imgui)
+
+if(USE_X11)
+    pkg_check_modules(XRANDR REQUIRED xrandr)
+    find_library(X11 X11 REQUIRED)
+    find_library(XEXT Xext REQUIRED)
+
+    list(APPEND DEFINES "USE_X11")
+    list(APPEND ARGS ${XRANDR_CFLAGS})
+    list(APPEND LIBS ${X11} ${XEXT} ${XRANDR_LIBRARIES})
+    list(APPEND SOURCES ../common/video/opengl/glx_context.cpp
+                        ../external/glad/src/glx.c)
+endif()
 
 if(USE_WAYLAND)
     pkg_check_modules(WAYLAND REQUIRED wayland-client wayland-egl)
@@ -386,6 +396,7 @@ add_executable(snes9x-gtk ${SOURCES} ${jma} ${CMAKE_CURRENT_BINARY_DIR}/gtk_snes
 target_include_directories(snes9x-gtk PRIVATE ${INCLUDES})
 target_compile_options(snes9x-gtk PRIVATE ${ARGS})
 target_link_libraries(snes9x-gtk PRIVATE ${LIBS})
+target_link_options(snes9x-gtk PRIVATE ${LINKARGS})
 target_compile_definitions(snes9x-gtk PRIVATE ${DEFINES})
 
 if(USE_SLANG)

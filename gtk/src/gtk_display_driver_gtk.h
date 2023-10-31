@@ -5,6 +5,7 @@
 \*****************************************************************************/
 
 #pragma once
+#include <functional>
 #include "gtk_display_driver.h"
 
 class S9xGTKDisplayDriver : public S9xDisplayDriver
@@ -34,4 +35,6 @@ class S9xGTKDisplayDriver : public S9xDisplayDriver
 
     int last_known_width;
     int last_known_height;
+
+    std::function<void()> next_draw;
 };

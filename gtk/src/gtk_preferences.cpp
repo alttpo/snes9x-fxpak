@@ -467,7 +467,9 @@ void Snes9xPreferences::move_settings_to_dialog()
     else
         set_entry_text("export_directory", config->export_directory.c_str());
 
+#ifdef USE_X11
     set_combo("resolution_combo",          config->xrr_index);
+#endif
     set_combo("scale_method_combo",        config->scale_method);
     set_spin ("save_sram_after_sec",       Settings.AutoSaveDelay);
     set_label("save_sram_after_sec_label", ngettext("second after change", "seconds after change", get_spin("save_sram_after_sec")));
@@ -566,6 +568,7 @@ void Snes9xPreferences::get_settings_from_dialog()
         sound_needs_restart = true;
     }
 
+#ifdef USE_X11
     if ((config->change_display_resolution != get_check("change_display_resolution") ||
             (config->change_display_resolution &&
                     (config->xrr_index != get_combo("resolution_combo")))) &&
@@ -580,6 +583,7 @@ void Snes9xPreferences::get_settings_from_dialog()
     {
         config->xrr_index = get_combo("resolution_combo");
     }
+#endif
 
     config->change_display_resolution = get_check("change_display_resolution");
 
