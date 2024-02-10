@@ -79,6 +79,7 @@ class Snes9xWindow : public GtkBuilderWindow
     bool button_release(GdkEventButton *event);
     bool motion_notify(GdkEventMotion *event);
 
+    bool has_cairo() const;
     cairo_t *get_cairo();
     void release_cairo();
 

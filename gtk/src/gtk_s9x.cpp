@@ -297,6 +297,18 @@ static void RunAnimatedBackgrounds()
 static void pause_loop()
 {
     RunAnimatedBackgrounds();
+
+    if (!gui_config->rom_loaded)
+        return;
+
+    // NOTE(jsd): while paused we don't need to update the screen very often:
+    static gint64 last_draw = 0;
+    gint64 now = g_get_monotonic_time();
+    if (now - last_draw >= 250000)
+    {
+        last_draw = now;
+        top_level->drawing_area->queue_draw();
+    }
 }
 
 static void game_loop()

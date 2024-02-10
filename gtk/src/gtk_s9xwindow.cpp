@@ -505,7 +505,7 @@ bool Snes9xWindow::draw(const Cairo::RefPtr<Cairo::Context> &cr)
 
     if ((is_paused() || NetPlay.Paused) && (gui_config->splash_image < SPLASH_IMAGE_STARFIELD || gui_config->rom_loaded))
     {
-        S9xDeinitUpdate(last_width, last_height);
+        //S9xDeinitUpdate(last_width, last_height);
     }
 
     this->cr = nullptr;
@@ -1484,6 +1484,11 @@ void Snes9xWindow::resize_to_multiple(int factor)
     int w = h * S9xGetAspect() + 0.5;
 
     resize_viewport(w, h);
+}
+
+bool Snes9xWindow::has_cairo() const
+{
+    return cr;
 }
 
 cairo_t *Snes9xWindow::get_cairo()

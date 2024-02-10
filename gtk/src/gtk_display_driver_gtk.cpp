@@ -34,10 +34,7 @@ void S9xGTKDisplayDriver::output(void *src,
                                  int dst_width,
                                  int dst_height)
 {
-    // drawing may only be performed from signal_draw, so queue up the operation:
-    drawing_area->queue_draw();
-
-    next_draw = [=]() {
+    next_draw = [=](){
         if (last_known_width != dst_width || last_known_height != dst_height)
         {
             clear();
@@ -79,6 +76,12 @@ void S9xGTKDisplayDriver::output(void *src,
 
         window->release_cairo();
     };
+
+    if (window->has_cairo()) {
+        next_draw();
+    } else {
+        drawing_area->queue_draw();
+    }
 
     window->set_mouseable_area(x, y, width, height);
 }
@@ -139,7 +142,8 @@ void S9xGTKDisplayDriver::clear()
 
 void S9xGTKDisplayDriver::refresh()
 {
-    //clear();
+    // this refresh() method is only called from signal_draw.
+
     if (next_draw) {
         next_draw();
     }
