@@ -62,16 +62,20 @@ void S9xParsePortConfig(ConfigFile &conf, int pass)
 Snes9xConfig::Snes9xConfig()
 {
     joystick_threshold = 40;
+#ifdef USE_X11
     xrr_crtc_info = nullptr;
     xrr_screen_resources = nullptr;
+#endif
 }
 
 Snes9xConfig::~Snes9xConfig()
 {
+#ifdef USE_X11
     if (xrr_crtc_info)
         XRRFreeCrtcInfo(xrr_crtc_info);
     if (xrr_screen_resources)
         XRRFreeScreenResources(xrr_screen_resources);
+#endif
 }
 
 int Snes9xConfig::load_defaults()
