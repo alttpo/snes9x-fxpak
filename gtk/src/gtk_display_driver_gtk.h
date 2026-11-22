@@ -23,6 +23,7 @@ class S9xGTKDisplayDriver : public S9xDisplayDriver
     int get_height() override { return last_known_height; }
 
   private:
+    std::vector<uint32_t> bsnes_pixels;
     void clear();
     void output(void *src,
                 int src_pitch,

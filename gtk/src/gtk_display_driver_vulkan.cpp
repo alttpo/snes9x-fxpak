@@ -157,7 +157,7 @@ int S9xVulkanDisplayDriver::init()
         }
     }
 
-    simple_output = std::make_unique<Vulkan::SimpleOutput>(context.get(), vk::Format::eR5G6B5UnormPack16);
+    simple_output = std::make_unique<Vulkan::SimpleOutput>(context.get(), vk::Format::eB8G8R8A8Unorm);
 
     return 0;
 }
@@ -198,14 +198,16 @@ void S9xVulkanDisplayDriver::update(uint16_t *buffer, int width, int height, int
     auto viewport = S9xApplyAspect(width, height, current_width, current_height);
     bool retval = false;
 
+    uint8_t *pixels = (uint8_t *)S9xConvertToBsnesColors(buffer, width, height, stride_in_pixels, bsnes_pixels);
+
     if (shaderchain)
     {
-        retval = shaderchain->do_frame_without_swap((uint8_t *)buffer, width, height, stride_in_pixels << 1, vk::Format::eR5G6B5UnormPack16, viewport.x, viewport.y, viewport.w, viewport.h);
+        retval = shaderchain->do_frame_without_swap(pixels, width, height, width * 4, vk::Format::eB8G8R8A8Unorm, viewport.x, viewport.y, viewport.w, viewport.h);
     }
     else if (simple_output)
     {
         simple_output->set_filter(Settings.BilinearFilter);
-        retval = simple_output->do_frame_without_swap((uint8_t *)buffer, width, height, stride_in_pixels << 1, viewport.x, viewport.y, viewport.w, viewport.h);
+        retval = simple_output->do_frame_without_swap(pixels, width, height, width * 4, viewport.x, viewport.y, viewport.w, viewport.h);
     }
 
     if (retval)

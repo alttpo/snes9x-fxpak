@@ -43,6 +43,7 @@ class S9xOpenGLDisplayDriver : public S9xDisplayDriver
     void regrow() override;
 
   private:
+    std::vector<uint32_t> bsnes_pixels;
     bool opengl_defaults();
     void swap_buffers();
     bool load_shaders(const char *);

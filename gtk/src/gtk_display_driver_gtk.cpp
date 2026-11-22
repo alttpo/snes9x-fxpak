@@ -22,7 +22,8 @@ void S9xGTKDisplayDriver::update(uint16_t *buffer, int width, int height, int st
     if (width <= 0)
         return;
     S9xRect dst = S9xApplyAspect(width, height, drawing_area->get_width(), drawing_area->get_height());
-    output(buffer, stride_in_pixels * 2, dst.x, dst.y, width, height, dst.w, dst.h);
+    uint32_t *pixels = S9xConvertToBsnesColors(buffer, width, height, stride_in_pixels, bsnes_pixels);
+    output(pixels, width * 4, dst.x, dst.y, width, height, dst.w, dst.h);
 }
 
 void S9xGTKDisplayDriver::output(void *src,
@@ -46,7 +47,7 @@ void S9xGTKDisplayDriver::output(void *src,
         cairo_t *cr = window->get_cairo();
         cairo_surface_t *surface;
 
-        surface = cairo_image_surface_create_for_data((unsigned char *)src, CAIRO_FORMAT_RGB16_565, width, height, src_pitch);
+        surface = cairo_image_surface_create_for_data((unsigned char *)src, CAIRO_FORMAT_RGB24, width, height, src_pitch);
 
         cairo_set_source_surface(cr, surface, 0, 0);
 

@@ -5,6 +5,7 @@
 \*****************************************************************************/
 
 #pragma once
+#include <vector>
 #include "gtk_s9x.h"
 #include "gtk_display_driver.h"
 
@@ -46,6 +47,9 @@ struct S9xRect
 void S9xRegisterYUVTables(uint8 *y, uint8 *u, uint8 *v);
 double S9xGetAspect();
 S9xRect S9xApplyAspect(int, int, int, int);
+// Converts an RGB565 frame to width * height 0xFFRRGGBB pixels in dst, using
+// bsnes-as's colors at its default gamma of 150%. Returns dst's data.
+uint32_t *S9xConvertToBsnesColors(const uint16_t *src, int width, int height, int src_stride_in_pixels, std::vector<uint32_t> &dst);
 void S9xConvertYUV(void *src_buffer,
                    void *dst_buffer,
                    int src_pitch,

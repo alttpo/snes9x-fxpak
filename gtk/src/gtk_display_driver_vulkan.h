@@ -35,6 +35,7 @@ class S9xVulkanDisplayDriver : public S9xDisplayDriver
     static int query_availability();
 
   private:
+    std::vector<uint32_t> bsnes_pixels;
     bool init_imgui();
 
     std::unique_ptr<Vulkan::Context> context;

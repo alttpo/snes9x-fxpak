@@ -4,6 +4,8 @@
    For further information, consult the LICENSE file in the root directory.
 \*****************************************************************************/
 
+#include <cmath>
+#include <vector>
 #include "gtk_compat.h"
 #include "threadpool.h"
 
@@ -125,6 +127,60 @@ double S9xGetAspect()
     }
 
     return aspect;
+}
+
+// Matches bsnes-as's Program::updateVideoPalette() at its defaults
+// (luminance 100%, saturation 100%, gamma 150%): each 5-bit channel is
+// expanded to 16 bits, then gamma 1.5 is applied only to values in the lower
+// half of the range (bsnes leaves values above 32767 linear), then the top
+// 8 bits are kept.
+static const uint32_t *bsnes_color_table()
+{
+    static std::vector<uint32_t> table;
+    if (!table.empty())
+        return table.data();
+
+    const double gamma = 150 / 100.0;
+    const double reciprocal = 1.0 / 32767.0;
+
+    uint32_t channel[32];
+    for (int c = 0; c < 32; c++)
+    {
+        uint16_t v = c << 3 | c >> 2;
+        v = v << 8 | v;
+        if (v <= 32767)
+            v = (uint16_t)(32767 * pow(v * reciprocal, gamma));
+        channel[c] = v >> 8;
+    }
+
+    table.resize(65536);
+    for (int p = 0; p < 65536; p++)
+    {
+        uint32_t r = channel[(p >> 11) & 0x1f];
+        uint32_t g = channel[(p >> 6) & 0x1f];
+        uint32_t b = channel[p & 0x1f];
+        table[p] = 0xff000000 | r << 16 | g << 8 | b;
+    }
+
+    return table.data();
+}
+
+uint32_t *S9xConvertToBsnesColors(const uint16_t *src, int width, int height, int src_stride_in_pixels, std::vector<uint32_t> &buffer)
+{
+    const uint32_t *table = bsnes_color_table();
+
+    if ((int)buffer.size() < width * height)
+        buffer.resize(width * height);
+
+    for (int y = 0; y < height; y++)
+    {
+        const uint16_t *in = src + y * src_stride_in_pixels;
+        uint32_t *out = &buffer[y * width];
+        for (int x = 0; x < width; x++)
+            out[x] = table[in[x]];
+    }
+
+    return buffer.data();
 }
 
 S9xRect S9xApplyAspect(int src_width,
