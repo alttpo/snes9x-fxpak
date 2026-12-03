@@ -132,6 +132,7 @@ void S9xPortSoundDeinit()
         driver->deinit();
 
     delete driver;
+    driver = nullptr;
 }
 
 void S9xSoundStart()
@@ -149,6 +150,12 @@ void S9xSoundStop()
 static std::vector<int16_t> temp_buffer;
 void S9xSamplesAvailable(void *userdata)
 {
+    if (!driver)
+    {
+        S9xClearSamples();
+        return;
+    }
+
     bool clear_leftover_samples = false;
     int samples = S9xGetSampleCount();
     int space_free = driver->space_free();
@@ -198,7 +205,13 @@ void S9xSamplesAvailable(void *userdata)
 bool8 S9xOpenSoundDevice()
 {
     if (gui_config->mute_sound)
+    {
+        // The driver is never opened, so its buffer is unallocated. Drop any
+        // callback left over from a previous unmuted open, or the APU would
+        // keep pushing samples into it.
+        S9xSetSamplesAvailableCallback(nullptr, nullptr);
         return false;
+    }
 
     gui_config->sound_buffer_size = CLAMP(gui_config->sound_buffer_size, 2, 256);
 
