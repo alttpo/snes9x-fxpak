@@ -78,7 +78,9 @@ list(APPEND SOURCES src/gtk_display_driver_opengl.cpp
                     ../external/glad/src/gl.c
                     src/gtk_shader_parameters.cpp
                     ../common/video/std_chrono_throttle.cpp
-                    ../common/video/std_chrono_throttle.hpp)
+                    ../common/video/std_chrono_throttle.hpp
+                    ../fxpak-usb2/fxpak_usb2.cpp)
+list(APPEND DEFINES "FXPAK_USB2")
 list(APPEND INCLUDES ../external/glad/include)
 
 if(USE_SLANG)
