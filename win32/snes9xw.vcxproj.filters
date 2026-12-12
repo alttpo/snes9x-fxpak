@@ -51,6 +51,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\fxpak-remex\fxpak_remex.h">
+      <Filter>Emu</Filter>
+    </ClInclude>
     <ClInclude Include="..\statemanager.h">
       <Filter>Emu</Filter>
     </ClInclude>
@@ -802,6 +805,9 @@
     </ClCompile>
     <ClCompile Include="CCheatGroupDialog.cpp">
       <Filter>GUI</Filter>
+    </ClCompile>
+    <ClCompile Include="..\fxpak-remex\fxpak_remex.cpp">
+      <Filter>Emu</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

@@ -48,6 +48,7 @@
 #include "../controls.h"
 #include "../conffile.h"
 #include "../statemanager.h"
+#include "../fxpak-remex/fxpak_remex.h"
 #include "AVIOutput.h"
 #include "InputCustom.h"
 #include <vector>
@@ -3506,7 +3507,9 @@ int WINAPI WinMain(
 				}
 			}
 
+			S9xFxpakEnterMainLoop();
 			S9xMainLoop();
+			S9xFxpakLeaveMainLoop();
 			GUI.FrameCount++;
 			if (GUI.CursorTimer)
 			{
@@ -3560,6 +3563,7 @@ loop_exit:
     WinSaveConfigFile ();
 	WinCleanupConfigData();
 
+	S9xFxpakDeinit();
 	Memory.Deinit();
 
 	ClearExts();

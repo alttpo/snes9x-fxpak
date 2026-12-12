@@ -1,32 +1,39 @@
-# FXPAK USB protocol v2 test device
+# Emulated FXPAK for the Remex protocol
 
-An emulated FXPAK serial port for the GTK build, speaking USB protocol v2 (the sd2snes firmware's
-`src/USB_PROTOCOL_V2.md`) over named pipes, so clients such as SNI can be developed and tested
-without hardware.
+An emulated FXPAK serial port speaking Remex, the Retro Memory Extensions protocol (the sd2snes
+firmware's `src/REMEX.md`), over a TCP connection on 127.0.0.1, so clients such as SNI can be
+developed and tested without hardware. It builds into both the GTK and the Windows (win32) frontends.
 
 ## Use
 
-    SNES9X_FXPAK_PIPE=/tmp/fxpak snes9x-gtk game.sfc
+    SNES9X_FXPAK_PORT=24940 snes9x-gtk game.sfc
 
-This creates three FIFOs:
+On Windows, set the variable before starting `snes9x.exe`:
 
-| Path | Direction | Role |
-|---|---|---|
-| `/tmp/fxpak.in` | host writes | the CDC OUT endpoint |
-| `/tmp/fxpak.out` | host reads | the CDC IN endpoint |
-| `/tmp/fxpak.ctl` | host writes | `break`, `break on`, `break off` (CDC SEND_BREAK), one per line |
+    set SNES9X_FXPAK_PORT=24940
+    snes9x.exe game.sfc
 
-Opening `.in` for writing is "opening the port"; closing it is dropping DTR, and resets everything.
-A host should open `.out` for reading (non-blocking) before it opens `.in`.
+The device listens on `127.0.0.1` only, at the given port (24940 is the port SNI looks for by
+default). The byte stream on a connection is exactly what flows over the FXPAK's CDC serial port:
 
-The sd2snes repo's `utils/usbv2test.py pipe:/tmp/fxpak` runs the protocol checks against it.
+| Serial port | TCP |
+|---|---|
+| open the port (assert DTR) | connect |
+| close the port (drop DTR): resets everything | close the connection |
+| CDC SEND_BREAK: resets everything | close the connection and connect again |
+
+Only one connection is the open port at a time. Another connection waits, unread, until the
+current one closes, and then becomes the open port. A waiting connection that closes is dropped
+without any effect, so checking whether the port is listening does not disturb a session.
+
+The sd2snes repo's `utils/remextest.py tcp:127.0.0.1:24940` runs the protocol checks against it.
 
 ## What is modelled
 
 The device runs on its own thread in wall-clock time. The protocol code is a near line-for-line
-port of the firmware's `usbproto2.c`, running on the same rings (512 bytes in, 1 KiB out), endpoints,
+port of the firmware's `remex.c`, running on the same rings (512 bytes in, 1 KiB out), endpoints,
 flush and flow-control rules as `cdcuser.c`. So request ordering, watcher skipping when the transmit
-ring is half full, the 1 s stall timeout and BREAK/DTR resets behave as on hardware.
+ring is half full, the 1 s stall timeout and DTR resets behave as on hardware.
 
 Timing (defaults; FXPAK Pro, STM32F401):
 
@@ -94,7 +101,7 @@ and exit.
 
 ## Not emulated
 
-- Legacy protocol commands, apart from the v2 escape. Any other legacy command block gets a
+- Legacy protocol commands, apart from the Remex escape. Any other legacy command block gets a
   legacy error response.
 - MSU-1 (so `$03` never returns `BUSY`), the reset button, and the shadow WRAM's snooping.
 - The in-game hook at `$2A10` (button combos, WRAM cheats, savestates), and the FPGA's choice of

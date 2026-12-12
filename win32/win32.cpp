@@ -30,6 +30,7 @@
 #include <io.h>
 
 #include <math.h>
+#include "../fxpak-remex/fxpak_remex.h"
 
 struct SJoyState Joystick [16];
 uint32 joypads [8];
@@ -827,6 +828,9 @@ void InitSnes9x( void)
 //#endif
 	S9xCustomDisplayString = S9xWinDisplayString;
     Memory.Init();
+
+    // emulated FXPAK speaking Remex on 127.0.0.1 (SNES9X_FXPAK_PORT)
+    S9xFxpakInit();
 
 	extern void S9xPostRomInit();
 	Memory.PostRomInitFunc = S9xPostRomInit;

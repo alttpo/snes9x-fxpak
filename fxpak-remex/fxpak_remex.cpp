@@ -1,22 +1,23 @@
 /*****************************************************************************\
-  FXPAK USB protocol v2 test device. See fxpak_usb2.h and README.md.
+  Emulated FXPAK speaking the Remex (Retro Memory Extensions) protocol. See
+  fxpak_remex.h and README.md.
 
   Structure
 
   The device runs on its own thread and keeps the firmware's structure: the
-  protocol code (a close port of the firmware's usbproto2.c) is written in the
+  protocol code (a close port of the firmware's remex.c) is written in the
   same blocking style, on top of the same two stream rings as cdcuser.c (512
   bytes in, 1024 bytes out) and the same 64-byte bulk endpoints.
 
   Time
 
   The device runs in wall-clock time, so that a host on the other end of the
-  pipes sees real latencies. The MCU has a clock, `vclock`, that every
+  connection sees real latencies. The MCU has a clock, `vclock`, that every
   modelled operation (an FPGA memory access, a USB interrupt) advances by its
   cost; when vclock gets more than PACE_AHEAD_NS ahead of the wall clock the
   thread sleeps until the wall clock catches up. The USB bus is modelled
   lazily: whenever the MCU's clock moves, the bus is advanced to it, moving
-  one 64-byte packet per slot between the host pipes and the endpoints.
+  one 64-byte packet per slot between the host connection and the endpoints.
 
   Emulation normally runs a whole frame in a burst and then sleeps. While a
   host is connected, the emulator instead paces itself per scanline so that
@@ -26,9 +27,20 @@
   each memory access, at a scanline boundary or while the emulator sleeps.
 \*****************************************************************************/
 
-#include "fxpak_usb2.h"
+#ifdef _WIN32
+// before port.h pulls in windows.h, which would otherwise bring in winsock 1
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mmsystem.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winmm.lib")
+#endif
+#endif
 
-#ifdef FXPAK_USB2
+#include "fxpak_remex.h"
+
+#ifdef FXPAK_REMEX
 
 #include <atomic>
 #include <chrono>
@@ -44,11 +56,16 @@
 #include <vector>
 
 #include <errno.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/select.h>
-#include <sys/stat.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include "snes9x.h"
 #include "memmap.h"
@@ -56,9 +73,47 @@
 
 extern uint8 OpenBus;
 
-bool S9xFxpakUsb2Enabled = false;
+bool S9xFxpakEnabled = false;
 
 namespace {
+
+/*****************************************************************************
+ * sockets
+ *****************************************************************************/
+
+#ifdef _WIN32
+typedef SOCKET sock_t;
+const sock_t BAD_SOCK = INVALID_SOCKET;
+int sock_error() { return WSAGetLastError(); }
+bool sock_would_block(int e) { return e == WSAEWOULDBLOCK; }
+void sock_close(sock_t s) { closesocket(s); }
+bool sock_nonblock(sock_t s) { u_long on = 1; return ioctlsocket(s, FIONBIO, &on) == 0; }
+const int SEND_FLAGS = 0;
+#else
+typedef int sock_t;
+const sock_t BAD_SOCK = -1;
+int sock_error() { return errno; }
+bool sock_would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == EINTR; }
+void sock_close(sock_t s) { close(s); }
+bool sock_nonblock(sock_t s) { int f = fcntl(s, F_GETFL); return f >= 0 && fcntl(s, F_SETFL, f | O_NONBLOCK) == 0; }
+#ifdef MSG_NOSIGNAL
+const int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+const int SEND_FLAGS = 0; // SIGPIPE is ignored instead
+#endif
+#endif
+
+/* select() on Windows ignores nfds; elsewhere it is the highest fd + 1 */
+void fd_add(sock_t s, fd_set *set, int &nfds)
+{
+    FD_SET(s, set);
+#ifndef _WIN32
+    if (s + 1 > nfds)
+        nfds = s + 1;
+#else
+    (void)nfds;
+#endif
+}
 
 typedef int64_t ns_t;
 
@@ -143,8 +198,7 @@ const ns_t PACE_AHEAD_NS = 1 * MS;
 const ns_t EMU_AHEAD_NS = 1 * MS;
 const ns_t EMU_BEHIND_NS = 4 * MS;
 
-const ns_t STALL_NS = 1000 * MS;          /* P2_STALL_TICKS */
-const ns_t OUT_OPEN_RETRY_NS = 5 * MS;    /* try to open the host's read end */
+const ns_t STALL_NS = 1000 * MS;          /* REMEX_STALL_TICKS */
 
 void logf(const char *fmt, ...)
 {
@@ -245,10 +299,10 @@ uint8_t *cart_map(uint32_t addr, uint32_t &len, bool write)
 }
 
 /* CMD space, SNES addresses */
-#define P2_CMD_START        (0x2A00)
-#define P2_CMD_END          (0x2E00)
-#define P2_CMD_EXE          (0x2C00)
-#define P2_CMD_MAP          (0x2BB2)
+#define REMEX_CMD_START        (0x2A00)
+#define REMEX_CMD_END          (0x2E00)
+#define REMEX_CMD_EXE          (0x2C00)
+#define REMEX_CMD_MAP          (0x2BB2)
 
 /* The FPGA's 1 KiB snescmd block RAM, seen by the SNES at $2A00-$2DFF in
    banks $00-$3F/$80-$BF while unlocked. Indexed by address bits 9-0, as the
@@ -264,9 +318,9 @@ double hook_enable_at = 0;  /* emu_ns when the hook hold-off ends */
 void snescmd_store(uint16_t addr, uint8_t v)
 {
     snescmd[addr & 0x3FF] = v;
-    if (addr == P2_CMD_EXE)
+    if (addr == REMEX_CMD_EXE)
         exe_present = v != 0;
-    else if (addr == P2_CMD_MAP)
+    else if (addr == REMEX_CMD_MAP)
         map_reg = v & 0x3F;
 }
 
@@ -285,54 +339,54 @@ struct Ring
     uint32_t head = 0, tail = 0;
 };
 
-enum p2_status
+enum remex_status
 {
-    P2_OK = 0x00,
-    P2_BAD_SEQ,
-    P2_BAD_OPCODE,
-    P2_BAD_LENGTH,
-    P2_BAD_ARGUMENT,
-    P2_BAD_ADDRESS,
-    P2_ID_RANGE,
-    P2_ID_IN_USE,
-    P2_ID_NOT_FOUND,
-    P2_SET_IN_USE,
-    P2_NO_RESOURCES,
-    P2_BUSY,
-    P2_NOT_AVAILABLE,
-    P2_IO_ERROR
+    REMEX_OK = 0x00,
+    REMEX_BAD_SEQ,
+    REMEX_BAD_OPCODE,
+    REMEX_BAD_LENGTH,
+    REMEX_BAD_ARGUMENT,
+    REMEX_BAD_ADDRESS,
+    REMEX_ID_RANGE,
+    REMEX_ID_IN_USE,
+    REMEX_ID_NOT_FOUND,
+    REMEX_SET_IN_USE,
+    REMEX_NO_RESOURCES,
+    REMEX_BUSY,
+    REMEX_NOT_AVAILABLE,
+    REMEX_IO_ERROR
 };
 
-#define P2_VERSION          (1)
-#define P2_MAX_SETS         (32)
-#define P2_MAX_WATCHERS     (16)
-#define P2_REGION_POOL      (256)
-#define P2_REQS_PER_SERVICE (8)
-#define P2_FW_VERSION       (0x31554D45u) /* "EMU1" */
+#define REMEX_VERSION          (1)
+#define REMEX_MAX_SETS         (32)
+#define REMEX_MAX_WATCHERS     (16)
+#define REMEX_REGION_POOL      (256)
+#define REMEX_REQS_PER_SERVICE (8)
+#define REMEX_FW_VERSION       (0x31554D45u) /* "EMU1" */
 
-#define P2_OP_EXIT          (0x00)
-#define P2_OP_HELLO         (0x01)
-#define P2_OP_AUTOSAVE      (0x02)
-#define P2_OP_SYNC_SRAM     (0x03)
-#define P2_OP_SET_DEFINE    (0x10)
-#define P2_OP_SET_FREE      (0x11)
-#define P2_OP_SET_CLEAR     (0x12)
-#define P2_OP_READ          (0x20)
-#define P2_OP_WRITE         (0x30)
-#define P2_OP_WATCH_ADD     (0x40)
-#define P2_OP_WATCH_REMOVE  (0x41)
-#define P2_OP_WATCH_CLEAR   (0x42)
-#define P2_OP_CMD_READ      (0x50)
-#define P2_OP_CMD_WRITE     (0x51)
-#define P2_OP_WATCH_EVENT   (0xC0)
-#define P2_CHANNEL_OOB      (0x80)
+#define REMEX_OP_EXIT          (0x00)
+#define REMEX_OP_HELLO         (0x01)
+#define REMEX_OP_AUTOSAVE      (0x02)
+#define REMEX_OP_SYNC_SRAM     (0x03)
+#define REMEX_OP_SET_DEFINE    (0x10)
+#define REMEX_OP_SET_FREE      (0x11)
+#define REMEX_OP_SET_CLEAR     (0x12)
+#define REMEX_OP_READ          (0x20)
+#define REMEX_OP_WRITE         (0x30)
+#define REMEX_OP_WATCH_ADD     (0x40)
+#define REMEX_OP_WATCH_REMOVE  (0x41)
+#define REMEX_OP_WATCH_CLEAR   (0x42)
+#define REMEX_OP_CMD_READ      (0x50)
+#define REMEX_OP_CMD_WRITE     (0x51)
+#define REMEX_OP_WATCH_EVENT   (0xC0)
+#define REMEX_CHANNEL_OOB      (0x80)
 
 #define USB_PKT             (64)
 #define USB_BLOCK_SIZE      (512)
 
-typedef uint32_t p2_region_t;
+typedef uint32_t remex_region_t;
 
-struct p2_set
+struct remex_set
 {
     uint16_t start;
     uint8_t count;
@@ -340,7 +394,7 @@ struct p2_set
     uint16_t total;
 };
 
-struct p2_watcher
+struct remex_watcher
 {
     uint32_t b_addr;
     uint8_t used;
@@ -351,39 +405,36 @@ struct p2_watcher
     uint8_t skipped;
 };
 
-inline uint32_t region_addr(p2_region_t r) { return r & 0xFFFFFF; }
-inline uint16_t region_size(p2_region_t r) { uint16_t s = r >> 24; return s ? s : 256; }
-inline p2_region_t region_decode(const uint8_t *p)
+inline uint32_t region_addr(remex_region_t r) { return r & 0xFFFFFF; }
+inline uint16_t region_size(remex_region_t r) { uint16_t s = r >> 24; return s ? s : 256; }
+inline remex_region_t region_decode(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
-inline bool region_valid(p2_region_t r) { return region_addr(r) + region_size(r) <= 0x1000000; }
+inline bool region_valid(remex_region_t r) { return region_addr(r) + region_size(r) <= 0x1000000; }
 
 class Device
 {
   public:
-    explicit Device(const std::string &base)
-        : in_path(base + ".in"), out_path(base + ".out"), ctl_path(base + ".ctl")
-    {
-    }
+    explicit Device(uint16_t port) : port(port) {}
 
-    bool open_fifos();
+    bool listen_host();
     void run();
     void close_all();
 
   private:
-    /* ---- host pipes ---- */
-    std::string in_path, out_path, ctl_path;
-    int in_fd = -1, out_fd = -1, ctl_fd = -1;
-    std::string host_pending; /* written by the device, not yet taken by the pipe */
-    std::string ctl_line;
-    ns_t next_out_open = 0;
+    /* ---- host connection (TCP on 127.0.0.1) ---- */
+    uint16_t port;
+    sock_t listen_sock = BAD_SOCK;
+    sock_t conn = BAD_SOCK;            /* the open port */
+    std::vector<sock_t> waiting;       /* accepted, waiting for conn to close */
+    std::string host_pending; /* sent by the device, not yet taken by the socket */
 
-    void host_connect();
+    void accept_hosts();
+    void host_connect(sock_t s);
     void host_disconnect(const char *why);
-    void try_open_out();
     bool flush_host_pending();
-    void read_ctl();
+    bool conn_readable();
     void wait_fds(ns_t timeout);
 
     /* ---- USB bus and CDC endpoints/rings (cdcuser.c) ---- */
@@ -397,10 +448,9 @@ class Device
     bool tx_zlp = false;
     bool tx_flush = false;
     bool stream = false;
-    bool discard = false;   /* BREAK on */
     ns_t bus_time = 0;
     bool prefer_in = false;
-    /* host controller: the next OUT packet, read from the pipe */
+    /* host controller: the next OUT packet, read from the connection */
     uint8_t host_out[USB_PKT];
     uint32_t host_out_len = 0;
     bool host_out_have = false;
@@ -453,40 +503,40 @@ class Device
     void check_connect();
     void reset_all();
     void legacy_service();
-    void enter_proto2(const uint8_t *nonce);
+    void enter_remex(const uint8_t *nonce);
 
-    /* ---- usbproto2.c ---- */
-    bool p2_active = false;
-    bool p2_abort = false;
-    bool p2_exit = false;
-    uint8_t p2_expect_seq = 0;
-    uint8_t p2_oob_seq = 0;
-    uint8_t p2_watcher_count = 0;
-    p2_region_t p2_pool[P2_REGION_POOL];
-    uint16_t p2_pool_used = 0;
-    p2_set p2_sets[P2_MAX_SETS];
-    p2_watcher p2_watchers[P2_MAX_WATCHERS];
-    uint8_t p2_buf[256];
+    /* ---- remex.c ---- */
+    bool remex_active = false;
+    bool remex_abort = false;
+    bool remex_exit = false;
+    uint8_t remex_expect_seq = 0;
+    uint8_t remex_oob_seq = 0;
+    uint8_t remex_watcher_count = 0;
+    remex_region_t remex_pool[REMEX_REGION_POOL];
+    uint16_t remex_pool_used = 0;
+    remex_set remex_sets[REMEX_MAX_SETS];
+    remex_watcher remex_watchers[REMEX_MAX_WATCHERS];
+    uint8_t remex_buf[256];
 
-    bool p2_should_stop();
-    int p2_rx(uint8_t *dst, uint32_t n);
-    int p2_skip(uint32_t n) { return p2_rx(nullptr, n); }
-    int p2_tx(const uint8_t *src, uint32_t n);
-    int p2_tx_header(uint8_t op, uint8_t seq, uint8_t status, uint16_t len);
-    void p2_reply(uint8_t op, uint8_t seq, uint8_t status);
-    void p2_reply_u8(uint8_t op, uint8_t seq, uint8_t status, uint8_t value);
-    void p2_fail(uint8_t op, uint8_t seq, uint32_t remaining, uint8_t status);
-    int p2_rx_fixed(uint8_t op, uint8_t seq, uint16_t len, uint8_t *dst, uint16_t want);
-    int p2_tx_regions(const p2_region_t *regions, uint8_t count);
-    int p2_rx_region_write(uint32_t addr, uint16_t size);
-    uint8_t p2_state_flags();
-    void p2_send_hello(uint8_t seq, const uint8_t *nonce);
+    bool remex_should_stop();
+    int remex_rx(uint8_t *dst, uint32_t n);
+    int remex_skip(uint32_t n) { return remex_rx(nullptr, n); }
+    int remex_tx(const uint8_t *src, uint32_t n);
+    int remex_tx_header(uint8_t op, uint8_t seq, uint8_t status, uint16_t len);
+    void remex_reply(uint8_t op, uint8_t seq, uint8_t status);
+    void remex_reply_u8(uint8_t op, uint8_t seq, uint8_t status, uint8_t value);
+    void remex_fail(uint8_t op, uint8_t seq, uint32_t remaining, uint8_t status);
+    int remex_rx_fixed(uint8_t op, uint8_t seq, uint16_t len, uint8_t *dst, uint16_t want);
+    int remex_tx_regions(const remex_region_t *regions, uint8_t count);
+    int remex_rx_region_write(uint32_t addr, uint16_t size);
+    uint8_t remex_state_flags();
+    void remex_send_hello(uint8_t seq, const uint8_t *nonce);
     void op_exit(uint8_t op, uint8_t seq, uint16_t len);
     void op_hello(uint8_t op, uint8_t seq, uint16_t len);
     void op_autosave(uint8_t op, uint8_t seq, uint16_t len);
     void op_sync_sram(uint8_t op, uint8_t seq, uint16_t len);
     void op_set_define(uint8_t op, uint8_t seq, uint16_t len);
-    void p2_set_free(uint8_t id);
+    void remex_set_free(uint8_t id);
     void op_set_free(uint8_t op, uint8_t seq, uint16_t len);
     void op_set_clear(uint8_t op, uint8_t seq, uint16_t len);
     void op_read_set(uint8_t op, uint8_t seq, uint16_t len);
@@ -496,15 +546,15 @@ class Device
     void op_cmd_read(uint8_t op, uint8_t seq, uint16_t len);
     void op_cmd_write(uint8_t op, uint8_t seq, uint16_t len);
     void op_watch_add(uint8_t op, uint8_t seq, uint16_t len);
-    void p2_watch_remove(uint8_t wid);
+    void remex_watch_remove(uint8_t wid);
     void op_watch_remove(uint8_t op, uint8_t seq, uint16_t len);
     void op_watch_clear(uint8_t op, uint8_t seq, uint16_t len);
-    void p2_watch_fire(uint8_t wid, uint8_t b);
-    void p2_watch_pass();
-    void p2_dispatch(uint8_t op, uint8_t seq, uint16_t len);
-    void usbproto2_reset();
-    void usbproto2_start(const uint8_t *nonce);
-    void usbproto2_service();
+    void remex_watch_fire(uint8_t wid, uint8_t b);
+    void remex_watch_pass();
+    void remex_dispatch(uint8_t op, uint8_t seq, uint16_t len);
+    void remex_reset();
+    void remex_start(const uint8_t *nonce);
+    void remex_service();
 
     /* ---- statistics ---- */
     struct
@@ -516,61 +566,136 @@ class Device
 };
 
 /*****************************************************************************
- * host pipes
+ * host connection
+ *
+ * The device listens on 127.0.0.1. One connection at a time is the open
+ * serial port: connecting asserts DTR, and closing drops it, which resets
+ * everything. A host sends a BREAK by closing and reconnecting, which has the
+ * same effect. Further connections wait, unread, until the current one
+ * closes; one that closes while waiting is dropped without effect, so
+ * probing the port does not disturb a session.
  *****************************************************************************/
 
-bool make_fifo(const std::string &path)
+bool Device::listen_host()
 {
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0)
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
     {
-        if (S_ISFIFO(st.st_mode))
-            return true;
-        logf("%s exists and is not a FIFO", path.c_str());
+        logf("WSAStartup failed");
         return false;
     }
-    if (mkfifo(path.c_str(), 0600) != 0)
+#endif
+    listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listen_sock == BAD_SOCK)
     {
-        logf("mkfifo %s: %s", path.c_str(), strerror(errno));
+        logf("socket: error %d", sock_error());
         return false;
     }
-    return true;
-}
-
-bool Device::open_fifos()
-{
-    if (!make_fifo(in_path) || !make_fifo(out_path) || !make_fifo(ctl_path))
-        return false;
-    // Opening the read ends non-blocking succeeds without a writer. The
-    // control pipe is also opened for writing so it never reads EOF.
-    in_fd = open(in_path.c_str(), O_RDONLY | O_NONBLOCK);
-    ctl_fd = open(ctl_path.c_str(), O_RDWR | O_NONBLOCK);
-    if (in_fd < 0 || ctl_fd < 0)
+    int on = 1;
+#ifdef _WIN32
+    setsockopt(listen_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof(on));
+#else
+    setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof(on));
+#endif
+    sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(listen_sock, (const sockaddr *)&sa, sizeof(sa)) != 0 || listen(listen_sock, 4) != 0 ||
+        !sock_nonblock(listen_sock))
     {
-        logf("open: %s", strerror(errno));
+        logf("listen on 127.0.0.1:%u: error %d", port, sock_error());
         return false;
     }
-    logf("host writes %s, reads %s, control %s", in_path.c_str(), out_path.c_str(), ctl_path.c_str());
+    logf("listening on 127.0.0.1:%u", port);
     return true;
 }
 
 void Device::close_all()
 {
-    if (in_fd >= 0) close(in_fd);
-    if (out_fd >= 0) close(out_fd);
-    if (ctl_fd >= 0) close(ctl_fd);
-    in_fd = out_fd = ctl_fd = -1;
+    for (sock_t s : waiting)
+        sock_close(s);
+    waiting.clear();
+    if (conn != BAD_SOCK)
+        sock_close(conn);
+    if (listen_sock != BAD_SOCK)
+        sock_close(listen_sock);
+    conn = listen_sock = BAD_SOCK;
+#ifdef _WIN32
+    WSACleanup();
+#endif
 }
 
-/* A writer appeared on the input pipe: the host opened the port. */
-void Device::host_connect()
+/* true if s's peer has closed (or the socket failed), without consuming data */
+bool peer_closed(sock_t s)
 {
+    char b;
+    int n = recv(s, &b, 1, MSG_PEEK);
+    if (n > 0)
+        return false;
+    if (n == 0)
+        return true;
+    return !sock_would_block(sock_error());
+}
+
+/* Accept new connections, drop waiting ones that have closed, and open the
+   port for the oldest waiting one once the current one is gone. */
+void Device::accept_hosts()
+{
+    if (listen_sock == BAD_SOCK)
+        return;
+    for (;;)
+    {
+        sock_t s = accept(listen_sock, nullptr, nullptr);
+        if (s == BAD_SOCK)
+            break;
+        int on = 1;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof(on));
+#ifdef SO_NOSIGPIPE
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&on, sizeof(on));
+#endif
+        if (!sock_nonblock(s))
+        {
+            sock_close(s);
+            continue;
+        }
+        waiting.push_back(s);
+    }
+    if (waiting.empty())
+        return;
+    for (size_t i = 0; i < waiting.size();)
+    {
+        if (peer_closed(waiting[i]))
+        {
+            sock_close(waiting[i]);
+            waiting.erase(waiting.begin() + i);
+        }
+        else
+            i++;
+    }
+    // the current host may have gone without the bus noticing yet
+    if (conn != BAD_SOCK && !waiting.empty() && peer_closed(conn))
+        host_disconnect("connection closed");
+    if (conn == BAD_SOCK && !waiting.empty())
+    {
+        sock_t s = waiting.front();
+        waiting.erase(waiting.begin());
+        host_connect(s);
+    }
+}
+
+void Device::host_connect(sock_t s)
+{
+    conn = s;
+    out_idle = true;
     host_connected.store(true);
     logf("host connected");
 }
 
 /* The host closed the port (DTR drop): end any session and forget data
-   addressed to it. Closing our write end lets the output pipe empty. */
+   addressed to it, and anything it sent that the device has not taken. */
 void Device::host_disconnect(const char *why)
 {
     if (host_connected.load())
@@ -578,117 +703,76 @@ void Device::host_disconnect(const char *why)
     host_connected.store(false);
     reset_requested = true;
     host_out_have = false;
+    out_held = false;
     out_idle = true;
-    if (in_fd >= 0)
-        close(in_fd);
-    in_fd = open(in_path.c_str(), O_RDONLY | O_NONBLOCK);
-    if (out_fd >= 0)
-        close(out_fd);
-    out_fd = -1;
+    if (conn != BAD_SOCK)
+        sock_close(conn);
+    conn = BAD_SOCK;
     host_pending.clear();
-}
-
-void Device::try_open_out()
-{
-    if (out_fd >= 0)
-        return;
-    ns_t w = wall_ns();
-    if (w < next_out_open)
-        return;
-    next_out_open = w + OUT_OPEN_RETRY_NS;
-    // fails with ENXIO until the host has the read end open
-    out_fd = open(out_path.c_str(), O_WRONLY | O_NONBLOCK);
 }
 
 bool Device::flush_host_pending()
 {
     while (!host_pending.empty())
     {
-        if (out_fd < 0)
+        if (conn == BAD_SOCK)
             return false;
-        ssize_t n = write(out_fd, host_pending.data(), host_pending.size());
+        int n = send(conn, host_pending.data(), (int)host_pending.size(), SEND_FLAGS);
         if (n > 0)
         {
             host_pending.erase(0, n);
             continue;
         }
-        if (n < 0 && errno == EPIPE)
-        {
-            host_disconnect("output pipe closed");
-            return false;
-        }
+        if (n < 0 && !sock_would_block(sock_error()))
+            host_disconnect("send failed");
         return false;
     }
     return true;
 }
 
-/* Control pipe, one command per line:
-     break       a timed CDC SEND_BREAK: reset everything
-     break on    reset, and discard received data until "break off"
-     break off   stop discarding */
-void Device::read_ctl()
+/* the host has sent data (or closed) that the device has not read */
+bool Device::conn_readable()
 {
-    char buf[256];
-    ssize_t n;
-    while ((n = read(ctl_fd, buf, sizeof(buf))) > 0)
-    {
-        ctl_line.append(buf, n);
-        size_t nl;
-        while ((nl = ctl_line.find('\n')) != std::string::npos)
-        {
-            std::string line = ctl_line.substr(0, nl);
-            ctl_line.erase(0, nl + 1);
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
-                line.pop_back();
-            if (line == "break")
-            {
-                logf("break");
-                reset_requested = true;
-            }
-            else if (line == "break on")
-            {
-                logf("break on");
-                reset_requested = true;
-                discard = true;
-            }
-            else if (line == "break off")
-            {
-                logf("break off");
-                discard = false;
-            }
-            else if (!line.empty())
-                logf("unknown control command '%s'", line.c_str());
-        }
-    }
+    if (conn == BAD_SOCK)
+        return false;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    int nfds = 0;
+    fd_add(conn, &rfds, nfds);
+    struct timeval tv = {0, 0};
+    return select(nfds, &rfds, nullptr, nullptr, &tv) > 0;
 }
 
-/* Wait up to timeout for something to happen on the pipes the device would
+/* Wait up to timeout for something to happen on the sockets the device would
    react to right now. */
 void Device::wait_fds(ns_t timeout)
 {
     fd_set rfds, wfds;
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);
-    int maxfd = ctl_fd;
-    FD_SET(ctl_fd, &rfds);
+    int nfds = 0;
+    if (listen_sock != BAD_SOCK)
+        fd_add(listen_sock, &rfds, nfds);
     // only wake for input that the OUT endpoint can take
-    if (host_connected.load() && !out_held && !host_out_have && in_fd >= 0)
-    {
-        FD_SET(in_fd, &rfds);
-        if (in_fd > maxfd) maxfd = in_fd;
-    }
-    if (!host_pending.empty() && out_fd >= 0)
-    {
-        FD_SET(out_fd, &wfds);
-        if (out_fd > maxfd) maxfd = out_fd;
-    }
+    if (conn != BAD_SOCK && !out_held && !host_out_have)
+        fd_add(conn, &rfds, nfds);
+    if (!host_pending.empty() && conn != BAD_SOCK)
+        fd_add(conn, &wfds, nfds);
     if (timeout < 0)
         timeout = 0;
     struct timeval tv;
-    tv.tv_sec = timeout / 1000000000;
-    tv.tv_usec = (timeout % 1000000000) / 1000;
-    select(maxfd + 1, &rfds, &wfds, nullptr, &tv);
-    read_ctl();
+    tv.tv_sec = (long)(timeout / 1000000000);
+    tv.tv_usec = (long)((timeout % 1000000000) / 1000);
+#ifdef _WIN32
+    // Winsock fails select() with no sockets at all
+    if (listen_sock == BAD_SOCK && conn == BAD_SOCK)
+    {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(timeout));
+        return;
+    }
+#endif
+    select(nfds, &rfds, &wfds, nullptr, &tv);
+    accept_hosts();
 }
 
 /*****************************************************************************
@@ -698,25 +782,24 @@ void Device::wait_fds(ns_t timeout)
 /* The host sends one OUT packet, if it has data and the endpoint is free. */
 bool Device::usb_try_out()
 {
-    if (out_held || in_fd < 0)
+    if (out_held || conn == BAD_SOCK)
         return false;
     if (!host_out_have)
     {
-        ssize_t n = read(in_fd, host_out, sizeof(host_out));
+        int n = recv(conn, (char *)host_out, sizeof(host_out), 0);
         if (n == 0)
         {
-            // no writer: the port is closed
-            if (host_connected.load())
-                host_disconnect("input pipe closed");
+            host_disconnect("connection closed");
             return false;
         }
         if (n < 0)
         {
-            out_idle = true;
+            if (!sock_would_block(sock_error()))
+                host_disconnect("receive failed");
+            else
+                out_idle = true;
             return false;
         }
-        if (!host_connected.load())
-            host_connect();
         host_out_len = n;
         host_out_have = true;
         host_out_start = 0;
@@ -730,8 +813,6 @@ bool Device::usb_try_out()
     stats.host_in += host_out_len;
     // the USB IRQ (cdc_rx_pump)
     vclock += P.usb_irq_ns;
-    if (discard)
-        return true;
     memcpy(out_ep, host_out, host_out_len);
     out_ep_len = host_out_len;
     out_held = true;
@@ -748,17 +829,16 @@ bool Device::usb_try_in()
         tx_try();
     if (!tx_busy)
         return false;
-    try_open_out();
-    if (out_fd < 0)
+    if (conn == BAD_SOCK)
         return false;
     if (in_pkt_len)
     {
-        ssize_t n = write(out_fd, in_pkt, in_pkt_len);
+        int n = send(conn, (const char *)in_pkt, (int)in_pkt_len, SEND_FLAGS);
         if (n < 0)
         {
-            if (errno == EPIPE)
-                host_disconnect("output pipe closed");
-            // EAGAIN: the host is not reading, the packet stays
+            if (!sock_would_block(sock_error()))
+                host_disconnect("send failed");
+            // would block: the host is not reading, the packet stays
             return false;
         }
         if ((uint32_t)n < in_pkt_len)
@@ -894,7 +974,7 @@ void Device::wait_io(ns_t max_wait, bool jump)
     usb_advance(vclock);
     cdc_poll();
 
-    bool pending = tx_busy && out_fd >= 0 && host_pending.empty();
+    bool pending = tx_busy && conn != BAD_SOCK && host_pending.empty();
     ns_t done = bus_time + P.usb_packet_ns;
     if (!out_held && host_out_have)
     {
@@ -902,14 +982,8 @@ void Device::wait_io(ns_t max_wait, bool jump)
             done = std::max(bus_time, host_out_start) + P.usb_packet_ns;
         pending = true;
     }
-    if (!pending && !out_held && host_connected.load() && in_fd >= 0)
-    {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(in_fd, &rfds);
-        struct timeval tv = {0, 0};
-        pending = select(in_fd + 1, &rfds, nullptr, nullptr, &tv) > 0;
-    }
+    if (!pending && !out_held)
+        pending = conn_readable();
     if (pending)
     {
         if (jump)
@@ -926,15 +1000,10 @@ void Device::wait_io(ns_t max_wait, bool jump)
             if (done > w)
                 std::this_thread::sleep_for(std::chrono::nanoseconds(std::min(done - w, max_wait)));
         }
-        read_ctl();
+        accept_hosts();
         return;
     }
-    ns_t wait = max_wait;
-    if (out_fd < 0 && (tx_busy || !host_pending.empty()))
-        wait = std::min(wait, OUT_OPEN_RETRY_NS);
-    if (!host_connected.load())
-        wait = std::min(wait, 2 * MS); // the input pipe is probed, not selected
-    wait_fds(wait);
+    wait_fds(max_wait);
 }
 
 /* The MCU sleeps; the USB interrupt keeps running. */
@@ -1122,7 +1191,7 @@ void Device::snes_main_loop()
 void Device::reset_all()
 {
     cmd_len = 0;
-    usbproto2_reset();
+    remex_reset();
     // CDC_StreamMode(0): a packet in flight on the IN endpoint stays
     stream = false;
     rx.reset();
@@ -1141,7 +1210,7 @@ void Device::check_connect()
     cdc_poll();
 }
 
-void Device::enter_proto2(const uint8_t *nonce)
+void Device::enter_remex(const uint8_t *nonce)
 {
     // CDC_StreamMode(1) empties both rings
     stream = true;
@@ -1149,7 +1218,7 @@ void Device::enter_proto2(const uint8_t *nonce)
     tx.reset();
     tx_zlp = false;
     tx_flush = false;
-    usbproto2_start(nonce);
+    remex_start(nonce);
 }
 
 /* Legacy mode: only the escape command is emulated. Other commands are
@@ -1164,8 +1233,8 @@ void Device::legacy_service()
     {
         uint8_t nonce[4];
         memcpy(nonce, cmd_buf + 8, 4);
-        logf("escape: entering v2");
-        enter_proto2(nonce);
+        logf("escape: entering Remex");
+        enter_remex(nonce);
         return;
     }
     logf("legacy command %02x (space %02x) is not emulated", cmd_buf[4], cmd_buf[5]);
@@ -1173,34 +1242,34 @@ void Device::legacy_service()
     memcpy(resp, "USBA", 4);
     resp[4] = 0x0F; // USBINT_SERVER_OPCODE_RESPONSE
     resp[5] = 1;    // error
-    p2_tx(resp, sizeof(resp));
+    remex_tx(resp, sizeof(resp));
     tx_flush_now();
-    if (p2_abort)
+    if (remex_abort)
     {
-        p2_abort = false;
+        remex_abort = false;
         reset_requested = true;
     }
 }
 
 /*****************************************************************************
- * usbproto2.c, ported. Kept close to the firmware so the two can be compared.
+ * remex.c, ported. Kept close to the firmware so the two can be compared.
  *****************************************************************************/
 
-bool Device::p2_should_stop()
+bool Device::remex_should_stop()
 {
     if (reset_requested || quit.load())
-        p2_abort = true;
-    return p2_abort;
+        remex_abort = true;
+    return remex_abort;
 }
 
-int Device::p2_rx(uint8_t *dst, uint32_t n)
+int Device::remex_rx(uint8_t *dst, uint32_t n)
 {
     uint8_t scratch_buf[32];
     sync();
     ns_t last = vclock;
     while (n)
     {
-        if (p2_should_stop())
+        if (remex_should_stop())
             return -1;
         uint32_t got = rx_read(dst ? dst : scratch_buf, dst ? n : std::min<uint32_t>(n, sizeof(scratch_buf)));
         if (got)
@@ -1215,7 +1284,7 @@ int Device::p2_rx(uint8_t *dst, uint32_t n)
         if (vclock - last > STALL_NS)
         {
             logf("stall: host stopped sending in the middle of a request");
-            p2_abort = true;
+            remex_abort = true;
             return -1;
         }
         wait_io(1 * MS, true);
@@ -1223,13 +1292,13 @@ int Device::p2_rx(uint8_t *dst, uint32_t n)
     return 0;
 }
 
-int Device::p2_tx(const uint8_t *src, uint32_t n)
+int Device::remex_tx(const uint8_t *src, uint32_t n)
 {
     sync();
     ns_t last = vclock;
     while (n)
     {
-        if (p2_should_stop())
+        if (remex_should_stop())
             return -1;
         uint32_t put = tx_write(src, n);
         if (put)
@@ -1243,7 +1312,7 @@ int Device::p2_tx(const uint8_t *src, uint32_t n)
         if (vclock - last > STALL_NS)
         {
             logf("stall: host stopped reading");
-            p2_abort = true;
+            remex_abort = true;
             return -1;
         }
         wait_io(1 * MS, true);
@@ -1251,42 +1320,42 @@ int Device::p2_tx(const uint8_t *src, uint32_t n)
     return 0;
 }
 
-int Device::p2_tx_header(uint8_t op, uint8_t seq, uint8_t status, uint16_t len)
+int Device::remex_tx_header(uint8_t op, uint8_t seq, uint8_t status, uint16_t len)
 {
     uint8_t hdr[5] = { op, seq, status, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8) };
-    return p2_tx(hdr, sizeof(hdr));
+    return remex_tx(hdr, sizeof(hdr));
 }
 
-void Device::p2_reply(uint8_t op, uint8_t seq, uint8_t status)
+void Device::remex_reply(uint8_t op, uint8_t seq, uint8_t status)
 {
-    p2_tx_header(op, seq, status, 0);
+    remex_tx_header(op, seq, status, 0);
 }
 
-void Device::p2_reply_u8(uint8_t op, uint8_t seq, uint8_t status, uint8_t value)
+void Device::remex_reply_u8(uint8_t op, uint8_t seq, uint8_t status, uint8_t value)
 {
-    if (p2_tx_header(op, seq, status, 1))
+    if (remex_tx_header(op, seq, status, 1))
         return;
-    p2_tx(&value, 1);
+    remex_tx(&value, 1);
 }
 
-void Device::p2_fail(uint8_t op, uint8_t seq, uint32_t remaining, uint8_t status)
+void Device::remex_fail(uint8_t op, uint8_t seq, uint32_t remaining, uint8_t status)
 {
-    if (p2_skip(remaining))
+    if (remex_skip(remaining))
         return;
-    p2_reply(op, seq, status);
+    remex_reply(op, seq, status);
 }
 
-int Device::p2_rx_fixed(uint8_t op, uint8_t seq, uint16_t len, uint8_t *dst, uint16_t want)
+int Device::remex_rx_fixed(uint8_t op, uint8_t seq, uint16_t len, uint8_t *dst, uint16_t want)
 {
     if (len != want)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return -1;
     }
-    return p2_rx(dst, want);
+    return remex_rx(dst, want);
 }
 
-int Device::p2_tx_regions(const p2_region_t *regions, uint8_t count)
+int Device::remex_tx_regions(const remex_region_t *regions, uint8_t count)
 {
     for (uint8_t i = 0; i < count; i++)
     {
@@ -1294,9 +1363,9 @@ int Device::p2_tx_regions(const p2_region_t *regions, uint8_t count)
         uint16_t size = region_size(regions[i]);
         while (size)
         {
-            uint16_t chunk = size < sizeof(p2_buf) ? size : sizeof(p2_buf);
-            sram_readblock(p2_buf, addr, chunk);
-            if (p2_tx(p2_buf, chunk))
+            uint16_t chunk = size < sizeof(remex_buf) ? size : sizeof(remex_buf);
+            sram_readblock(remex_buf, addr, chunk);
+            if (remex_tx(remex_buf, chunk))
                 return -1;
             addr += chunk;
             size -= chunk;
@@ -1305,108 +1374,108 @@ int Device::p2_tx_regions(const p2_region_t *regions, uint8_t count)
     return 0;
 }
 
-int Device::p2_rx_region_write(uint32_t addr, uint16_t size)
+int Device::remex_rx_region_write(uint32_t addr, uint16_t size)
 {
     while (size)
     {
-        uint16_t chunk = size < sizeof(p2_buf) ? size : sizeof(p2_buf);
-        if (p2_rx(p2_buf, chunk))
+        uint16_t chunk = size < sizeof(remex_buf) ? size : sizeof(remex_buf);
+        if (remex_rx(remex_buf, chunk))
             return -1;
-        sram_writeblock(p2_buf, addr, chunk);
+        sram_writeblock(remex_buf, addr, chunk);
         addr += chunk;
         size -= chunk;
     }
     return 0;
 }
 
-uint8_t Device::p2_state_flags()
+uint8_t Device::remex_state_flags()
 {
     return (autosave_enabled() ? 0x01 : 0) | (autosave_override >= 0 ? 0x02 : 0);
 }
 
-void Device::p2_send_hello(uint8_t seq, const uint8_t *nonce)
+void Device::remex_send_hello(uint8_t seq, const uint8_t *nonce)
 {
     uint8_t p[16];
-    uint32_t fwver = P2_FW_VERSION;
+    uint32_t fwver = REMEX_FW_VERSION;
     memcpy(p, nonce, 4);
-    p[4] = P2_VERSION;
-    p[5] = P2_MAX_SETS;
-    p[6] = P2_MAX_WATCHERS;
-    p[7] = p2_state_flags();
-    p[8] = P2_REGION_POOL & 0xFF;
-    p[9] = P2_REGION_POOL >> 8;
+    p[4] = REMEX_VERSION;
+    p[5] = REMEX_MAX_SETS;
+    p[6] = REMEX_MAX_WATCHERS;
+    p[7] = remex_state_flags();
+    p[8] = REMEX_REGION_POOL & 0xFF;
+    p[9] = REMEX_REGION_POOL >> 8;
     p[10] = fwver & 0xFF;
     p[11] = (fwver >> 8) & 0xFF;
     p[12] = (fwver >> 16) & 0xFF;
     p[13] = (fwver >> 24) & 0xFF;
     p[14] = 0;
     p[15] = 0;
-    if (p2_tx_header(P2_OP_HELLO, seq, P2_OK, sizeof(p)))
+    if (remex_tx_header(REMEX_OP_HELLO, seq, REMEX_OK, sizeof(p)))
         return;
-    p2_tx(p, sizeof(p));
+    remex_tx(p, sizeof(p));
 }
 
 void Device::op_exit(uint8_t op, uint8_t seq, uint16_t len)
 {
     if (len)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return;
     }
-    p2_reply(op, seq, P2_OK);
+    remex_reply(op, seq, REMEX_OK);
     tx_flush_now();
     sync();
     ns_t start = vclock;
     while (!tx_idle())
     {
-        if (p2_should_stop())
+        if (remex_should_stop())
             return;
         cdc_poll();
         if (vclock - start > STALL_NS)
             break;
         wait_io(1 * MS, true);
     }
-    p2_exit = true;
+    remex_exit = true;
 }
 
 void Device::op_hello(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t nonce[4];
-    if (p2_rx_fixed(op, seq, len, nonce, 4))
+    if (remex_rx_fixed(op, seq, len, nonce, 4))
         return;
-    p2_send_hello(seq, nonce);
+    remex_send_hello(seq, nonce);
 }
 
 void Device::op_autosave(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t mode;
-    if (p2_rx_fixed(op, seq, len, &mode, 1))
+    if (remex_rx_fixed(op, seq, len, &mode, 1))
         return;
     if (mode > 2)
     {
-        p2_reply(op, seq, P2_BAD_ARGUMENT);
+        remex_reply(op, seq, REMEX_BAD_ARGUMENT);
         return;
     }
     autosave_override = (mode == 2) ? -1 : (int8_t)mode;
-    p2_reply_u8(op, seq, P2_OK, p2_state_flags());
+    remex_reply_u8(op, seq, REMEX_OK, remex_state_flags());
 }
 
 void Device::op_sync_sram(uint8_t op, uint8_t seq, uint16_t len)
 {
     if (len)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return;
     }
     if (!game_active() || !sram_bytes())
     {
-        p2_reply(op, seq, P2_NOT_AVAILABLE);
+        remex_reply(op, seq, REMEX_NOT_AVAILABLE);
         return;
     }
     // MSU-1 is not emulated: never BUSY
     save_srm();
     autosave_mark_saved();
-    p2_reply(op, seq, P2_OK);
+    remex_reply(op, seq, REMEX_OK);
 }
 
 void Device::op_set_define(uint8_t op, uint8_t seq, uint16_t len)
@@ -1414,63 +1483,63 @@ void Device::op_set_define(uint8_t op, uint8_t seq, uint16_t len)
     uint8_t hdr[2];
     if (len < 2)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return;
     }
-    if (p2_rx(hdr, 2))
+    if (remex_rx(hdr, 2))
         return;
     uint8_t id = hdr[0];
     uint8_t count = hdr[1];
     uint16_t remaining = len - 2;
 
-    if (remaining != 4 * (uint16_t)count) { p2_fail(op, seq, remaining, P2_BAD_LENGTH); return; }
-    if (id >= P2_MAX_SETS)                { p2_fail(op, seq, remaining, P2_ID_RANGE); return; }
-    if (p2_sets[id].count)                { p2_fail(op, seq, remaining, P2_ID_IN_USE); return; }
-    if (count == 0)                       { p2_fail(op, seq, remaining, P2_BAD_ARGUMENT); return; }
-    if (p2_pool_used + count > P2_REGION_POOL) { p2_fail(op, seq, remaining, P2_NO_RESOURCES); return; }
+    if (remaining != 4 * (uint16_t)count) { remex_fail(op, seq, remaining, REMEX_BAD_LENGTH); return; }
+    if (id >= REMEX_MAX_SETS)                { remex_fail(op, seq, remaining, REMEX_ID_RANGE); return; }
+    if (remex_sets[id].count)                { remex_fail(op, seq, remaining, REMEX_ID_IN_USE); return; }
+    if (count == 0)                       { remex_fail(op, seq, remaining, REMEX_BAD_ARGUMENT); return; }
+    if (remex_pool_used + count > REMEX_REGION_POOL) { remex_fail(op, seq, remaining, REMEX_NO_RESOURCES); return; }
 
     uint32_t total = 0;
     bool bad = false;
     for (uint8_t i = 0; i < count; i++)
     {
         uint8_t raw[4];
-        if (p2_rx(raw, 4))
+        if (remex_rx(raw, 4))
             return;
-        p2_region_t r = region_decode(raw);
+        remex_region_t r = region_decode(raw);
         if (!region_valid(r))
             bad = true;
-        p2_pool[p2_pool_used + i] = r;
+        remex_pool[remex_pool_used + i] = r;
         total += region_size(r);
     }
     if (bad)
     {
-        p2_reply(op, seq, P2_BAD_ADDRESS);
+        remex_reply(op, seq, REMEX_BAD_ADDRESS);
         return;
     }
 
-    p2_sets[id].start = p2_pool_used;
-    p2_sets[id].count = count;
-    p2_sets[id].refs = 0;
-    p2_sets[id].total = total;
-    p2_pool_used += count;
+    remex_sets[id].start = remex_pool_used;
+    remex_sets[id].count = count;
+    remex_sets[id].refs = 0;
+    remex_sets[id].total = total;
+    remex_pool_used += count;
 
-    if (p2_tx_header(op, seq, P2_OK, 2))
+    if (remex_tx_header(op, seq, REMEX_OK, 2))
         return;
     uint8_t t[2] = { (uint8_t)(total & 0xFF), (uint8_t)(total >> 8) };
-    p2_tx(t, 2);
+    remex_tx(t, 2);
 }
 
-void Device::p2_set_free(uint8_t id)
+void Device::remex_set_free(uint8_t id)
 {
-    p2_set *set = &p2_sets[id];
+    remex_set *set = &remex_sets[id];
     uint16_t start = set->start;
     uint8_t count = set->count;
-    memmove(&p2_pool[start], &p2_pool[start + count], (p2_pool_used - start - count) * sizeof(p2_region_t));
-    p2_pool_used -= count;
-    for (uint8_t i = 0; i < P2_MAX_SETS; i++)
+    memmove(&remex_pool[start], &remex_pool[start + count], (remex_pool_used - start - count) * sizeof(remex_region_t));
+    remex_pool_used -= count;
+    for (uint8_t i = 0; i < REMEX_MAX_SETS; i++)
     {
-        if (p2_sets[i].count && p2_sets[i].start > start)
-            p2_sets[i].start -= count;
+        if (remex_sets[i].count && remex_sets[i].start > start)
+            remex_sets[i].start -= count;
     }
     set->count = 0;
     set->total = 0;
@@ -1480,57 +1549,57 @@ void Device::p2_set_free(uint8_t id)
 void Device::op_set_free(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t id;
-    if (p2_rx_fixed(op, seq, len, &id, 1))
+    if (remex_rx_fixed(op, seq, len, &id, 1))
         return;
-    if (id >= P2_MAX_SETS)  { p2_reply(op, seq, P2_ID_RANGE); return; }
-    if (!p2_sets[id].count) { p2_reply(op, seq, P2_ID_NOT_FOUND); return; }
-    if (p2_sets[id].refs)   { p2_reply(op, seq, P2_SET_IN_USE); return; }
-    p2_set_free(id);
-    p2_reply(op, seq, P2_OK);
+    if (id >= REMEX_MAX_SETS)  { remex_reply(op, seq, REMEX_ID_RANGE); return; }
+    if (!remex_sets[id].count) { remex_reply(op, seq, REMEX_ID_NOT_FOUND); return; }
+    if (remex_sets[id].refs)   { remex_reply(op, seq, REMEX_SET_IN_USE); return; }
+    remex_set_free(id);
+    remex_reply(op, seq, REMEX_OK);
 }
 
 void Device::op_set_clear(uint8_t op, uint8_t seq, uint16_t len)
 {
     if (len)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return;
     }
-    for (uint8_t i = 0; i < P2_MAX_SETS; i++)
+    for (uint8_t i = 0; i < REMEX_MAX_SETS; i++)
     {
-        if (p2_sets[i].count && p2_sets[i].refs)
+        if (remex_sets[i].count && remex_sets[i].refs)
         {
-            p2_reply(op, seq, P2_SET_IN_USE);
+            remex_reply(op, seq, REMEX_SET_IN_USE);
             return;
         }
     }
-    memset(p2_sets, 0, sizeof(p2_sets));
-    p2_pool_used = 0;
-    p2_reply(op, seq, P2_OK);
+    memset(remex_sets, 0, sizeof(remex_sets));
+    remex_pool_used = 0;
+    remex_reply(op, seq, REMEX_OK);
 }
 
 void Device::op_read_set(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t id;
-    if (p2_rx_fixed(op, seq, len, &id, 1))
+    if (remex_rx_fixed(op, seq, len, &id, 1))
         return;
-    if (id >= P2_MAX_SETS)  { p2_reply(op, seq, P2_ID_RANGE); return; }
-    if (!p2_sets[id].count) { p2_reply(op, seq, P2_ID_NOT_FOUND); return; }
-    p2_set *set = &p2_sets[id];
-    if (p2_tx_header(op, seq, P2_OK, set->total))
+    if (id >= REMEX_MAX_SETS)  { remex_reply(op, seq, REMEX_ID_RANGE); return; }
+    if (!remex_sets[id].count) { remex_reply(op, seq, REMEX_ID_NOT_FOUND); return; }
+    remex_set *set = &remex_sets[id];
+    if (remex_tx_header(op, seq, REMEX_OK, set->total))
         return;
-    p2_tx_regions(&p2_pool[set->start], set->count);
+    remex_tx_regions(&remex_pool[set->start], set->count);
 }
 
 void Device::op_read_inline(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t count = op & 0x0F;
     uint8_t raw[4 * 15];
-    p2_region_t regions[15];
+    remex_region_t regions[15];
     uint32_t total = 0;
     bool bad = false;
 
-    if (p2_rx_fixed(op, seq, len, raw, 4 * count))
+    if (remex_rx_fixed(op, seq, len, raw, 4 * count))
         return;
     for (uint8_t i = 0; i < count; i++)
     {
@@ -1541,12 +1610,12 @@ void Device::op_read_inline(uint8_t op, uint8_t seq, uint16_t len)
     }
     if (bad)
     {
-        p2_reply(op, seq, P2_BAD_ADDRESS);
+        remex_reply(op, seq, REMEX_BAD_ADDRESS);
         return;
     }
-    if (p2_tx_header(op, seq, P2_OK, total))
+    if (remex_tx_header(op, seq, REMEX_OK, total))
         return;
-    p2_tx_regions(regions, count);
+    remex_tx_regions(regions, count);
 }
 
 void Device::op_write_set(uint8_t op, uint8_t seq, uint16_t len)
@@ -1554,24 +1623,24 @@ void Device::op_write_set(uint8_t op, uint8_t seq, uint16_t len)
     uint8_t id;
     if (len < 1)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return;
     }
-    if (p2_rx(&id, 1))
+    if (remex_rx(&id, 1))
         return;
     uint16_t remaining = len - 1;
-    if (id >= P2_MAX_SETS)              { p2_fail(op, seq, remaining, P2_ID_RANGE); return; }
-    if (!p2_sets[id].count)             { p2_fail(op, seq, remaining, P2_ID_NOT_FOUND); return; }
-    if (remaining != p2_sets[id].total) { p2_fail(op, seq, remaining, P2_BAD_LENGTH); return; }
+    if (id >= REMEX_MAX_SETS)              { remex_fail(op, seq, remaining, REMEX_ID_RANGE); return; }
+    if (!remex_sets[id].count)             { remex_fail(op, seq, remaining, REMEX_ID_NOT_FOUND); return; }
+    if (remaining != remex_sets[id].total) { remex_fail(op, seq, remaining, REMEX_BAD_LENGTH); return; }
 
-    p2_set *set = &p2_sets[id];
+    remex_set *set = &remex_sets[id];
     for (uint8_t i = 0; i < set->count; i++)
     {
-        p2_region_t r = p2_pool[set->start + i];
-        if (p2_rx_region_write(region_addr(r), region_size(r)))
+        remex_region_t r = remex_pool[set->start + i];
+        if (remex_rx_region_write(region_addr(r), region_size(r)))
             return;
     }
-    p2_reply(op, seq, P2_OK);
+    remex_reply(op, seq, REMEX_OK);
 }
 
 void Device::op_write_inline(uint8_t op, uint8_t seq, uint16_t len)
@@ -1582,46 +1651,46 @@ void Device::op_write_inline(uint8_t op, uint8_t seq, uint16_t len)
     for (uint8_t i = 0; i < count; i++)
     {
         uint8_t raw[4];
-        if (remaining < 4) { p2_fail(op, seq, remaining, P2_BAD_LENGTH); return; }
-        if (p2_rx(raw, 4))
+        if (remaining < 4) { remex_fail(op, seq, remaining, REMEX_BAD_LENGTH); return; }
+        if (remex_rx(raw, 4))
             return;
         remaining -= 4;
-        p2_region_t r = region_decode(raw);
+        remex_region_t r = region_decode(raw);
         uint16_t size = region_size(r);
-        if (remaining < size)  { p2_fail(op, seq, remaining, P2_BAD_LENGTH); return; }
-        if (!region_valid(r))  { p2_fail(op, seq, remaining, P2_BAD_ADDRESS); return; }
-        if (p2_rx_region_write(region_addr(r), size))
+        if (remaining < size)  { remex_fail(op, seq, remaining, REMEX_BAD_LENGTH); return; }
+        if (!region_valid(r))  { remex_fail(op, seq, remaining, REMEX_BAD_ADDRESS); return; }
+        if (remex_rx_region_write(region_addr(r), size))
             return;
         remaining -= size;
     }
     if (remaining)
     {
-        p2_fail(op, seq, remaining, P2_BAD_LENGTH);
+        remex_fail(op, seq, remaining, REMEX_BAD_LENGTH);
         return;
     }
-    p2_reply(op, seq, P2_OK);
+    remex_reply(op, seq, REMEX_OK);
 }
 
 void Device::op_cmd_read(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t p[4];
-    if (p2_rx_fixed(op, seq, len, p, 4))
+    if (remex_rx_fixed(op, seq, len, p, 4))
         return;
     uint16_t addr = p[0] | ((uint16_t)p[1] << 8);
     uint16_t size = p[2] | ((uint16_t)p[3] << 8);
-    if (size == 0) { p2_reply(op, seq, P2_BAD_ARGUMENT); return; }
-    if (addr < P2_CMD_START || (uint32_t)addr + size > P2_CMD_END)
+    if (size == 0) { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
+    if (addr < REMEX_CMD_START || (uint32_t)addr + size > REMEX_CMD_END)
     {
-        p2_reply(op, seq, P2_BAD_ADDRESS);
+        remex_reply(op, seq, REMEX_BAD_ADDRESS);
         return;
     }
-    if (p2_tx_header(op, seq, P2_OK, size))
+    if (remex_tx_header(op, seq, REMEX_OK, size))
         return;
     while (size)
     {
-        uint16_t chunk = std::min<uint16_t>(size, sizeof(p2_buf));
-        snescmd_readblock(p2_buf, addr, chunk);
-        if (p2_tx(p2_buf, chunk))
+        uint16_t chunk = std::min<uint16_t>(size, sizeof(remex_buf));
+        snescmd_readblock(remex_buf, addr, chunk);
+        if (remex_tx(remex_buf, chunk))
             return;
         addr += chunk;
         size -= chunk;
@@ -1635,51 +1704,51 @@ void Device::op_cmd_write(uint8_t op, uint8_t seq, uint16_t len)
     uint8_t p[2];
     if (len < 3)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return;
     }
-    if (p2_rx(p, 2))
+    if (remex_rx(p, 2))
         return;
     uint16_t addr = p[0] | ((uint16_t)p[1] << 8);
     uint16_t size = len - 2;
-    if (addr < P2_CMD_START || (uint32_t)addr + size > P2_CMD_END)
+    if (addr < REMEX_CMD_START || (uint32_t)addr + size > REMEX_CMD_END)
     {
-        p2_fail(op, seq, size, P2_BAD_ADDRESS);
+        remex_fail(op, seq, size, REMEX_BAD_ADDRESS);
         return;
     }
 
     int exe = -1;
     while (size)
     {
-        uint16_t chunk = std::min<uint16_t>(size, sizeof(p2_buf));
-        if (p2_rx(p2_buf, chunk))
+        uint16_t chunk = std::min<uint16_t>(size, sizeof(remex_buf));
+        if (remex_rx(remex_buf, chunk))
             return;
-        if (addr <= P2_CMD_EXE && P2_CMD_EXE < addr + chunk)
+        if (addr <= REMEX_CMD_EXE && REMEX_CMD_EXE < addr + chunk)
         {
-            uint16_t at = P2_CMD_EXE - addr;
-            exe = p2_buf[at];
+            uint16_t at = REMEX_CMD_EXE - addr;
+            exe = remex_buf[at];
             if (at)
-                snescmd_writeblock(p2_buf, addr, at);
+                snescmd_writeblock(remex_buf, addr, at);
             if (at + 1 < chunk)
-                snescmd_writeblock(p2_buf + at + 1, P2_CMD_EXE + 1, chunk - at - 1);
+                snescmd_writeblock(remex_buf + at + 1, REMEX_CMD_EXE + 1, chunk - at - 1);
         }
         else
-            snescmd_writeblock(p2_buf, addr, chunk);
+            snescmd_writeblock(remex_buf, addr, chunk);
         addr += chunk;
         size -= chunk;
     }
     if (exe >= 0)
     {
         uint8_t b = (uint8_t)exe;
-        snescmd_writeblock(&b, P2_CMD_EXE, 1);
+        snescmd_writeblock(&b, REMEX_CMD_EXE, 1);
     }
-    p2_reply(op, seq, P2_OK);
+    remex_reply(op, seq, REMEX_OK);
 }
 
 void Device::op_watch_add(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t p[7];
-    if (p2_rx_fixed(op, seq, len, p, 7))
+    if (remex_rx_fixed(op, seq, len, p, 7))
         return;
     uint8_t wid = p[0];
     uint32_t b_addr = (uint32_t)p[1] | ((uint32_t)p[2] << 8) | ((uint32_t)p[3] << 16);
@@ -1687,12 +1756,12 @@ void Device::op_watch_add(uint8_t op, uint8_t seq, uint16_t len)
     uint8_t n = p[5];
     uint8_t set = p[6];
 
-    if (wid >= P2_MAX_WATCHERS || set >= P2_MAX_SETS) { p2_reply(op, seq, P2_ID_RANGE); return; }
-    if (p2_watchers[wid].used)                         { p2_reply(op, seq, P2_ID_IN_USE); return; }
-    if (!p2_sets[set].count)                           { p2_reply(op, seq, P2_ID_NOT_FOUND); return; }
-    if (k < 1 || k > 8 || (uint16_t)n >= (1u << k))    { p2_reply(op, seq, P2_BAD_ARGUMENT); return; }
+    if (wid >= REMEX_MAX_WATCHERS || set >= REMEX_MAX_SETS) { remex_reply(op, seq, REMEX_ID_RANGE); return; }
+    if (remex_watchers[wid].used)                         { remex_reply(op, seq, REMEX_ID_IN_USE); return; }
+    if (!remex_sets[set].count)                           { remex_reply(op, seq, REMEX_ID_NOT_FOUND); return; }
+    if (k < 1 || k > 8 || (uint16_t)n >= (1u << k))    { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
 
-    p2_watcher *w = &p2_watchers[wid];
+    remex_watcher *w = &remex_watchers[wid];
     w->b_addr = b_addr;
     w->mask = (uint8_t)((1u << k) - 1);
     w->n = n;
@@ -1700,49 +1769,49 @@ void Device::op_watch_add(uint8_t op, uint8_t seq, uint16_t len)
     w->skipped = 0;
     w->prev = ((sram_readbyte(b_addr) & w->mask) == n);
     w->used = 1;
-    p2_sets[set].refs++;
-    p2_watcher_count++;
-    p2_reply(op, seq, P2_OK);
+    remex_sets[set].refs++;
+    remex_watcher_count++;
+    remex_reply(op, seq, REMEX_OK);
 }
 
-void Device::p2_watch_remove(uint8_t wid)
+void Device::remex_watch_remove(uint8_t wid)
 {
-    p2_watcher *w = &p2_watchers[wid];
-    p2_sets[w->set].refs--;
+    remex_watcher *w = &remex_watchers[wid];
+    remex_sets[w->set].refs--;
     w->used = 0;
-    p2_watcher_count--;
+    remex_watcher_count--;
 }
 
 void Device::op_watch_remove(uint8_t op, uint8_t seq, uint16_t len)
 {
     uint8_t wid;
-    if (p2_rx_fixed(op, seq, len, &wid, 1))
+    if (remex_rx_fixed(op, seq, len, &wid, 1))
         return;
-    if (wid >= P2_MAX_WATCHERS) { p2_reply(op, seq, P2_ID_RANGE); return; }
-    if (!p2_watchers[wid].used) { p2_reply(op, seq, P2_ID_NOT_FOUND); return; }
-    p2_watch_remove(wid);
-    p2_reply(op, seq, P2_OK);
+    if (wid >= REMEX_MAX_WATCHERS) { remex_reply(op, seq, REMEX_ID_RANGE); return; }
+    if (!remex_watchers[wid].used) { remex_reply(op, seq, REMEX_ID_NOT_FOUND); return; }
+    remex_watch_remove(wid);
+    remex_reply(op, seq, REMEX_OK);
 }
 
 void Device::op_watch_clear(uint8_t op, uint8_t seq, uint16_t len)
 {
     if (len)
     {
-        p2_fail(op, seq, len, P2_BAD_LENGTH);
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
         return;
     }
-    for (uint8_t i = 0; i < P2_MAX_WATCHERS; i++)
+    for (uint8_t i = 0; i < REMEX_MAX_WATCHERS; i++)
     {
-        if (p2_watchers[i].used)
-            p2_watch_remove(i);
+        if (remex_watchers[i].used)
+            remex_watch_remove(i);
     }
-    p2_reply(op, seq, P2_OK);
+    remex_reply(op, seq, REMEX_OK);
 }
 
-void Device::p2_watch_fire(uint8_t wid, uint8_t b)
+void Device::remex_watch_fire(uint8_t wid, uint8_t b)
 {
-    p2_watcher *w = &p2_watchers[wid];
-    p2_set *set = &p2_sets[w->set];
+    remex_watcher *w = &remex_watchers[wid];
+    remex_set *set = &remex_sets[w->set];
 
     if (tx.space() < tx.size / 2)
     {
@@ -1752,135 +1821,135 @@ void Device::p2_watch_fire(uint8_t wid, uint8_t b)
         return;
     }
     stats.events++;
-    if (p2_tx_header(P2_OP_WATCH_EVENT, p2_oob_seq++, P2_OK, 3 + set->total))
+    if (remex_tx_header(REMEX_OP_WATCH_EVENT, remex_oob_seq++, REMEX_OK, 3 + set->total))
         return;
     uint8_t p[3] = { wid, b, w->skipped };
     w->skipped = 0;
-    if (p2_tx(p, 3))
+    if (remex_tx(p, 3))
         return;
-    p2_tx_regions(&p2_pool[set->start], set->count);
+    remex_tx_regions(&remex_pool[set->start], set->count);
 }
 
-void Device::p2_watch_pass()
+void Device::remex_watch_pass()
 {
-    uint8_t b[P2_MAX_WATCHERS];
+    uint8_t b[REMEX_MAX_WATCHERS];
     uint8_t i, j;
 
-    if (!p2_watcher_count)
+    if (!remex_watcher_count)
         return;
 
-    for (i = 0; i < P2_MAX_WATCHERS; i++)
+    for (i = 0; i < REMEX_MAX_WATCHERS; i++)
     {
-        if (!p2_watchers[i].used)
+        if (!remex_watchers[i].used)
             continue;
         for (j = 0; j < i; j++)
         {
-            if (p2_watchers[j].used && p2_watchers[j].b_addr == p2_watchers[i].b_addr)
+            if (remex_watchers[j].used && remex_watchers[j].b_addr == remex_watchers[i].b_addr)
                 break;
         }
-        b[i] = (j < i) ? b[j] : sram_readbyte(p2_watchers[i].b_addr);
+        b[i] = (j < i) ? b[j] : sram_readbyte(remex_watchers[i].b_addr);
     }
 
-    for (i = 0; i < P2_MAX_WATCHERS && !p2_abort; i++)
+    for (i = 0; i < REMEX_MAX_WATCHERS && !remex_abort; i++)
     {
-        p2_watcher *w = &p2_watchers[i];
+        remex_watcher *w = &remex_watchers[i];
         if (!w->used)
             continue;
         uint8_t match = ((b[i] & w->mask) == w->n);
         if (match && !w->prev)
-            p2_watch_fire(i, b[i]);
+            remex_watch_fire(i, b[i]);
         w->prev = match;
     }
 }
 
-void Device::p2_dispatch(uint8_t op, uint8_t seq, uint16_t len)
+void Device::remex_dispatch(uint8_t op, uint8_t seq, uint16_t len)
 {
-    uint8_t rop = op & ~P2_CHANNEL_OOB;
+    uint8_t rop = op & ~REMEX_CHANNEL_OOB;
     stats.requests++;
 
-    if (seq != p2_expect_seq)
+    if (seq != remex_expect_seq)
     {
-        uint8_t expected = p2_expect_seq;
-        p2_expect_seq = seq + 1;
-        if (p2_skip(len))
+        uint8_t expected = remex_expect_seq;
+        remex_expect_seq = seq + 1;
+        if (remex_skip(len))
             return;
-        p2_reply_u8(rop, seq, P2_BAD_SEQ, expected);
+        remex_reply_u8(rop, seq, REMEX_BAD_SEQ, expected);
         return;
     }
-    p2_expect_seq = seq + 1;
+    remex_expect_seq = seq + 1;
 
-    if (!(op & P2_CHANNEL_OOB))
+    if (!(op & REMEX_CHANNEL_OOB))
     {
         switch (op)
         {
-            case P2_OP_EXIT:         op_exit(op, seq, len); return;
-            case P2_OP_HELLO:        op_hello(op, seq, len); return;
-            case P2_OP_AUTOSAVE:     op_autosave(op, seq, len); return;
-            case P2_OP_SYNC_SRAM:    op_sync_sram(op, seq, len); return;
-            case P2_OP_SET_DEFINE:   op_set_define(op, seq, len); return;
-            case P2_OP_SET_FREE:     op_set_free(op, seq, len); return;
-            case P2_OP_SET_CLEAR:    op_set_clear(op, seq, len); return;
-            case P2_OP_WATCH_ADD:    op_watch_add(op, seq, len); return;
-            case P2_OP_WATCH_REMOVE: op_watch_remove(op, seq, len); return;
-            case P2_OP_WATCH_CLEAR:  op_watch_clear(op, seq, len); return;
-            case P2_OP_CMD_READ:     op_cmd_read(op, seq, len); return;
-            case P2_OP_CMD_WRITE:    op_cmd_write(op, seq, len); return;
+            case REMEX_OP_EXIT:         op_exit(op, seq, len); return;
+            case REMEX_OP_HELLO:        op_hello(op, seq, len); return;
+            case REMEX_OP_AUTOSAVE:     op_autosave(op, seq, len); return;
+            case REMEX_OP_SYNC_SRAM:    op_sync_sram(op, seq, len); return;
+            case REMEX_OP_SET_DEFINE:   op_set_define(op, seq, len); return;
+            case REMEX_OP_SET_FREE:     op_set_free(op, seq, len); return;
+            case REMEX_OP_SET_CLEAR:    op_set_clear(op, seq, len); return;
+            case REMEX_OP_WATCH_ADD:    op_watch_add(op, seq, len); return;
+            case REMEX_OP_WATCH_REMOVE: op_watch_remove(op, seq, len); return;
+            case REMEX_OP_WATCH_CLEAR:  op_watch_clear(op, seq, len); return;
+            case REMEX_OP_CMD_READ:     op_cmd_read(op, seq, len); return;
+            case REMEX_OP_CMD_WRITE:    op_cmd_write(op, seq, len); return;
             default: break;
         }
-        if ((op & 0xF0) == P2_OP_READ)
+        if ((op & 0xF0) == REMEX_OP_READ)
         {
-            if (op == P2_OP_READ) op_read_set(op, seq, len);
+            if (op == REMEX_OP_READ) op_read_set(op, seq, len);
             else op_read_inline(op, seq, len);
             return;
         }
-        if ((op & 0xF0) == P2_OP_WRITE)
+        if ((op & 0xF0) == REMEX_OP_WRITE)
         {
-            if (op == P2_OP_WRITE) op_write_set(op, seq, len);
+            if (op == REMEX_OP_WRITE) op_write_set(op, seq, len);
             else op_write_inline(op, seq, len);
             return;
         }
     }
-    p2_fail(rop, seq, len, P2_BAD_OPCODE);
+    remex_fail(rop, seq, len, REMEX_BAD_OPCODE);
 }
 
-void Device::usbproto2_reset()
+void Device::remex_reset()
 {
-    if (p2_active)
-        logf("v2 session ended");
-    p2_active = false;
-    p2_abort = false;
-    p2_exit = false;
-    p2_expect_seq = 0;
-    p2_oob_seq = 0;
-    p2_pool_used = 0;
-    p2_watcher_count = 0;
-    memset(p2_sets, 0, sizeof(p2_sets));
-    memset(p2_watchers, 0, sizeof(p2_watchers));
+    if (remex_active)
+        logf("Remex session ended");
+    remex_active = false;
+    remex_abort = false;
+    remex_exit = false;
+    remex_expect_seq = 0;
+    remex_oob_seq = 0;
+    remex_pool_used = 0;
+    remex_watcher_count = 0;
+    memset(remex_sets, 0, sizeof(remex_sets));
+    memset(remex_watchers, 0, sizeof(remex_watchers));
     autosave_override = -1;
 }
 
-void Device::usbproto2_start(const uint8_t *nonce)
+void Device::remex_start(const uint8_t *nonce)
 {
     uint8_t n[4];
     memcpy(n, nonce, 4);
-    usbproto2_reset();
-    p2_active = true;
-    p2_send_hello(0xFF, n);
+    remex_reset();
+    remex_active = true;
+    remex_send_hello(0xFF, n);
     tx_flush_now();
-    if (p2_abort)
+    if (remex_abort)
         reset_requested = true;
 }
 
-void Device::usbproto2_service()
+void Device::remex_service()
 {
     uint8_t hdr[4];
 
-    if (!p2_active)
+    if (!remex_active)
         return;
 
     cdc_poll();
-    p2_watch_pass();
-    for (int i = 0; i < P2_REQS_PER_SERVICE && !p2_abort && !p2_exit; i++)
+    remex_watch_pass();
+    for (int i = 0; i < REMEX_REQS_PER_SERVICE && !remex_abort && !remex_exit; i++)
     {
         if (rx.avail() < sizeof(hdr))
         {
@@ -1889,13 +1958,13 @@ void Device::usbproto2_service()
                 break;
         }
         rx_read(hdr, sizeof(hdr));
-        p2_dispatch(hdr[0], hdr[1], hdr[2] | ((uint16_t)hdr[3] << 8));
-        if (!p2_abort && !p2_exit)
-            p2_watch_pass();
+        remex_dispatch(hdr[0], hdr[1], hdr[2] | ((uint16_t)hdr[3] << 8));
+        if (!remex_abort && !remex_exit)
+            remex_watch_pass();
     }
     tx_flush_now();
 
-    if (p2_abort || p2_exit)
+    if (remex_abort || remex_exit)
         reset_requested = true;
 }
 
@@ -1931,8 +2000,8 @@ void Device::run()
         usb_advance(vclock);
         check_connect();
 
-        if (p2_active)
-            usbproto2_service();
+        if (remex_active)
+            remex_service();
         else
             legacy_service();
         check_connect();
@@ -1966,7 +2035,7 @@ void Device::run()
         if (!busy)
         {
             ns_t until_main = next_main_loop - wall_ns();
-            ns_t wait = (p2_active && p2_watcher_count) ? 250 * US : 5 * MS;
+            ns_t wait = (remex_active && remex_watcher_count) ? 250 * US : 5 * MS;
             if (in_game && until_main < wait)
                 wait = std::max<ns_t>(until_main, 0);
             wait_io(wait, false);
@@ -2084,16 +2153,27 @@ std::thread device_thread;
  * interface
  *****************************************************************************/
 
-void S9xFxpakUsb2Init(void)
+void S9xFxpakInit(void)
 {
-    const char *base = getenv("SNES9X_FXPAK_PIPE");
-    if (!base || !*base || device)
+    const char *portstr = getenv("SNES9X_FXPAK_PORT");
+    if (!portstr || !*portstr || device)
         return;
+    long port = strtol(portstr, nullptr, 10);
+    if (port <= 0 || port > 65535)
+    {
+        fprintf(stderr, "[fxpak] SNES9X_FXPAK_PORT=%s is not a port number\n", portstr);
+        return;
+    }
     read_params();
-    // a host closing its read end must not kill the emulator
+#ifndef _WIN32
+    // a host closing its connection must not kill the emulator
     signal(SIGPIPE, SIG_IGN);
-    device.reset(new Device(base));
-    if (!device->open_fifos())
+#else
+    // per-scanline pacing needs sleeps shorter than the default 15.6 ms tick
+    timeBeginPeriod(1);
+#endif
+    device.reset(new Device((uint16_t)port));
+    if (!device->listen_host())
     {
         device->close_all();
         device.reset();
@@ -2103,13 +2183,13 @@ void S9xFxpakUsb2Init(void)
          (long long)P.read_byte_ns, (long long)P.write_byte_ns, (long long)P.access_setup_ns,
          USB_PKT * 1e3 / P.usb_packet_ns);
     hook_enable_at = emu_ns + P.hook_holdoff_ns;
-    S9xFxpakUsb2Enabled = true;
+    S9xFxpakEnabled = true;
     quit.store(false);
     device_thread = std::thread([] { device->run(); });
-    std::atexit(S9xFxpakUsb2Deinit);
+    std::atexit(S9xFxpakDeinit);
 }
 
-void S9xFxpakUsb2Deinit(void)
+void S9xFxpakDeinit(void)
 {
     if (!device)
         return;
@@ -2118,20 +2198,23 @@ void S9xFxpakUsb2Deinit(void)
         device_thread.join();
     device->close_all();
     device.reset();
-    S9xFxpakUsb2Enabled = false;
+    S9xFxpakEnabled = false;
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
 }
 
-void S9xFxpakUsb2EnterMainLoopSlow(void)
+void S9xFxpakEnterMainLoopSlow(void)
 {
     bus.lock();
 }
 
-void S9xFxpakUsb2LeaveMainLoopSlow(void)
+void S9xFxpakLeaveMainLoopSlow(void)
 {
     bus.unlock();
 }
 
-bool S9xFxpakUsb2GetPPUSlow(uint16 addr, uint8 &byte)
+bool S9xFxpakGetPPUSlow(uint16 addr, uint8 &byte)
 {
     if (addr >= 0xF000)
     {
@@ -2144,7 +2227,7 @@ bool S9xFxpakUsb2GetPPUSlow(uint16 addr, uint8 &byte)
         byte = rom >= (uint8_t *)CMemory::MAP_LAST ? rom[addr] : OpenBus;
         return true;
     }
-    if (addr >= P2_CMD_START && addr < P2_CMD_END && (exe_active || (map_reg & 0x02)))
+    if (addr >= REMEX_CMD_START && addr < REMEX_CMD_END && (exe_active || (map_reg & 0x02)))
     {
         byte = snescmd[addr & 0x3FF];
         return true;
@@ -2152,11 +2235,11 @@ bool S9xFxpakUsb2GetPPUSlow(uint16 addr, uint8 &byte)
     return false;
 }
 
-bool S9xFxpakUsb2SetPPUSlow(uint16 addr, uint8 byte)
+bool S9xFxpakSetPPUSlow(uint16 addr, uint8 byte)
 {
     if (addr >= 0xF000)
         return true; // ROM
-    if (addr >= P2_CMD_START && addr < P2_CMD_END && (exe_active || (map_reg & 0x01)))
+    if (addr >= REMEX_CMD_START && addr < REMEX_CMD_END && (exe_active || (map_reg & 0x01)))
     {
         snescmd_store(addr, byte);
         // CMD $85 (temporarily kill the NMI hook): hooks off for 10 s
@@ -2167,21 +2250,21 @@ bool S9xFxpakUsb2SetPPUSlow(uint16 addr, uint8 byte)
     return false;
 }
 
-uint16 S9xFxpakUsb2NmiSlow(uint16 vector)
+uint16 S9xFxpakNmiSlow(uint16 vector)
 {
     if (exe_active || !exe_present || emu_ns < hook_enable_at)
         return vector;
     exe_enter();
-    return P2_CMD_EXE;
+    return REMEX_CMD_EXE;
 }
 
-void S9xFxpakUsb2ResetSlow(void)
+void S9xFxpakResetSlow(void)
 {
     exe_exit();
     hook_enable_at = emu_ns + P.hook_holdoff_ns;
 }
 
-void S9xFxpakUsb2ScanlineSlow(int32 master_cycles)
+void S9xFxpakScanlineSlow(int32 master_cycles)
 {
     const double master_hz = Settings.PAL ? 21281370.0 : 21477272.0;
     emu_ns += master_cycles * 1e9 / master_hz;

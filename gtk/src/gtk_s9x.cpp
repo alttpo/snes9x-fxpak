@@ -27,7 +27,7 @@
 #include "memmap.h"
 #include "ppu.h"
 #include "fmt/format.h"
-#include "fxpak-usb2/fxpak_usb2.h"
+#include "fxpak-remex/fxpak_remex.h"
 
 static void check_pointer_timer();
 static bool idle_func();
@@ -78,8 +78,8 @@ int main(int argc, char *argv[])
     if (!Memory.Init() || !S9xInitAPU())
         exit(3);
 
-    // FXPAK USB protocol v2 test device on named pipes (SNES9X_FXPAK_PIPE)
-    S9xFxpakUsb2Init();
+    // emulated FXPAK speaking Remex on 127.0.0.1 (SNES9X_FXPAK_PORT)
+    S9xFxpakInit();
 
     top_level = new Snes9xWindow(gui_config);
 #ifdef GDK_WINDOWING_X11
@@ -344,9 +344,9 @@ static void game_loop()
         else
             Settings.Mute &= ~0x80;
 
-        S9xFxpakUsb2EnterMainLoop();
+        S9xFxpakEnterMainLoop();
         S9xMainLoop();
-        S9xFxpakUsb2LeaveMainLoop();
+        S9xFxpakLeaveMainLoop();
 
         S9xNetplayPop();
     }
