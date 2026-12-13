@@ -398,10 +398,10 @@ struct remex_watcher
 {
     uint32_t b_addr;
     uint8_t used;
-    uint8_t mask;
+    uint8_t mask; // 2^k - 1; 0 for k = 0, which fires on every change of b
     uint8_t n;
     uint8_t set;
-    uint8_t prev;
+    uint8_t prev; // k >= 1: condition held at the last evaluation; k = 0: last b
     uint8_t skipped;
 };
 
@@ -1759,7 +1759,7 @@ void Device::op_watch_add(uint8_t op, uint8_t seq, uint16_t len)
     if (wid >= REMEX_MAX_WATCHERS || set >= REMEX_MAX_SETS) { remex_reply(op, seq, REMEX_ID_RANGE); return; }
     if (remex_watchers[wid].used)                         { remex_reply(op, seq, REMEX_ID_IN_USE); return; }
     if (!remex_sets[set].count)                           { remex_reply(op, seq, REMEX_ID_NOT_FOUND); return; }
-    if (k < 1 || k > 8 || (uint16_t)n >= (1u << k))    { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
+    if (k > 8 || (uint16_t)n >= (1u << k))              { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
 
     remex_watcher *w = &remex_watchers[wid];
     w->b_addr = b_addr;
@@ -1767,7 +1767,7 @@ void Device::op_watch_add(uint8_t op, uint8_t seq, uint16_t len)
     w->n = n;
     w->set = set;
     w->skipped = 0;
-    w->prev = ((sram_readbyte(b_addr) & w->mask) == n);
+    w->prev = k ? ((sram_readbyte(b_addr) & w->mask) == n) : sram_readbyte(b_addr);
     w->used = 1;
     remex_sets[set].refs++;
     remex_watcher_count++;
@@ -1855,6 +1855,16 @@ void Device::remex_watch_pass()
         remex_watcher *w = &remex_watchers[i];
         if (!w->used)
             continue;
+        if (!w->mask)
+        {
+            // k = 0: every change of b
+            if (b[i] != w->prev)
+            {
+                w->prev = b[i];
+                remex_watch_fire(i, b[i]);
+            }
+            continue;
+        }
         uint8_t match = ((b[i] & w->mask) == w->n);
         if (match && !w->prev)
             remex_watch_fire(i, b[i]);
