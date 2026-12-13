@@ -432,7 +432,7 @@ bool Fs::entry_for(const fs::path &p, const std::string &name, Entry &e)
 bool Fs::init(const std::string &dir, std::string &err)
 {
     std::error_code ec;
-    fs::path p = fs::weakly_canonical(fs::u8path(dir), ec);
+    fs::path p = fs::weakly_canonical(path_from_utf8(dir), ec);
     if (ec)
     {
         err = ec.message();
@@ -455,7 +455,7 @@ int Fs::find_child(const fs::path &dir, const std::string &name, fs::path &out, 
     std::error_code ec;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
     {
-        std::string n = it->path().filename().u8string();
+        std::string n = path_to_utf8(it->path().filename());
         if (!name_equal(n, name) || !valid_name(n))
             continue;
         if (!usable(it->path(), is_dir))
@@ -495,7 +495,7 @@ int Fs::resolve(const Path &p, size_t count, fs::path &out, bool &is_dir)
 
 static std::string lock_key(const fs::path &p)
 {
-    return p.lexically_normal().u8string();
+    return path_to_utf8(p.lexically_normal());
 }
 
 int Fs::lock_state(const std::string &key, int &readers, int &writers) const
@@ -545,7 +545,7 @@ int Fs::stat(const Path &p, Entry &e)
     int r = resolve(p, p.size(), hp, is_dir);
     if (r != FR_OK)
         return r;
-    return entry_for(hp, hp.filename().u8string(), e) ? FR_OK : FR_NO_FILE;
+    return entry_for(hp, path_to_utf8(hp.filename()), e) ? FR_OK : FR_NO_FILE;
 }
 
 int Fs::mkdir(const Path &p, bool exist_ok, bool parents)
@@ -570,7 +570,7 @@ int Fs::mkdir(const Path &p, bool exist_ok, bool parents)
             return r;
         if (!last && !parents)
             return FR_NO_PATH;
-        next = cur / fs::u8path(p[i]);
+        next = cur / path_from_utf8(p[i]);
         std::error_code ec;
         if (!fs::create_directory(next, ec))
             return ec ? map_error(ec) : FR_EXIST;
@@ -631,12 +631,12 @@ int Fs::rename(const Path &from, const Path &to, bool replace)
     else if (r != FR_OK && r != FR_NO_FILE)
         return r;
 
-    fs::path target = dir / fs::u8path(to.back());
-    if (r == FR_OK && lock_key(dst) == lock_key(src) && dst.filename().u8string() != to.back())
+    fs::path target = dir / path_from_utf8(to.back());
+    if (r == FR_OK && lock_key(dst) == lock_key(src) && path_to_utf8(dst.filename()) != to.back())
     {
         // a change of case only: through a temporary name, for hosts whose
         // file systems are case-insensitive
-        fs::path tmp = dir / fs::u8path(to.back() + ".~remex-rename");
+        fs::path tmp = dir / path_from_utf8(to.back() + ".~remex-rename");
         fs::rename(src, tmp, ec);
         if (ec)
             return map_error(ec);
@@ -751,7 +751,7 @@ int Fs::open_file(uint8_t id, const Path &p, uint8_t mode, uint32_t &size)
     }
     else
     {
-        hp = dir / fs::u8path(p.back());
+        hp = dir / path_from_utf8(p.back());
         how = OPEN_RW_NEW;
     }
 
@@ -792,7 +792,7 @@ int Fs::open_dir(uint8_t id, const Path &p)
     std::error_code ec;
     for (fs::directory_iterator it(hp, ec), end; !ec && it != end; it.increment(ec))
     {
-        std::string name = it->path().filename().u8string();
+        std::string name = path_to_utf8(it->path().filename());
         Entry e;
         if (valid_name(name) && entry_for(it->path(), name, e))
             h.list.push_back(e);
@@ -819,7 +819,7 @@ int Fs::close(uint8_t id)
         {
             // FatFs sets the modification time when it closes a written file
             std::error_code ec;
-            fs::last_write_time(fs::u8path(h.key), fs::file_time_type::clock::now(), ec);
+            fs::last_write_time(path_from_utf8(h.key), fs::file_time_type::clock::now(), ec);
         }
     }
     h = Handle();

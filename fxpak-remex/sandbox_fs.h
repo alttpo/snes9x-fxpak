@@ -24,6 +24,23 @@
 namespace sandbox_fs
 {
 
+// UTF-8 <-> path conversions that compile as C++17 (u8string() returns
+// std::string) and as C++20 (it returns std::u8string; u8path is deprecated).
+inline std::string path_to_utf8(const std::filesystem::path &p)
+{
+    auto s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
+
+inline std::filesystem::path path_from_utf8(const std::string &s)
+{
+#if defined(__cpp_char8_t)
+    return std::filesystem::path(std::u8string(s.begin(), s.end()));
+#else
+    return std::filesystem::u8path(s);
+#endif
+}
+
 /* FRESULT values (section 10.2), and BAD_PATH and DISK_FULL as results */
 enum Result : int
 {

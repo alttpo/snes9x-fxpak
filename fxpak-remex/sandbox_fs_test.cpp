@@ -132,9 +132,9 @@ int main()
     {
         Fs sd;
         std::string err;
-        CHECK(!sd.init((tmp / "missing").u8string(), err));
-        CHECK(!sd.init((root / "File.txt").u8string(), err));
-        CHECK(sd.init(root_link.u8string(), err));
+        CHECK(!sd.init(path_to_utf8(tmp / "missing"), err));
+        CHECK(!sd.init(path_to_utf8(root / "File.txt"), err));
+        CHECK(sd.init(path_to_utf8(root_link), err));
 
         Entry e;
         CHECK(sd.stat(P("/"), e) == FR_OK && e.attr == AM_DIR && e.name.empty());

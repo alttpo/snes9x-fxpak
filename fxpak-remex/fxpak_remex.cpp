@@ -2047,7 +2047,7 @@ bool Device::set_sd_root(const char *dir)
         logf("filesystem: SNES9X_FXPAK_SD_ROOT=%s: %s; the filesystem is off", dir, err.c_str());
         return false;
     }
-    logf("filesystem: serving %s as the SD card", sd.root_path().u8string().c_str());
+    logf("filesystem: serving %s as the SD card", sandbox_fs::path_to_utf8(sd.root_path()).c_str());
     return true;
 }
 
