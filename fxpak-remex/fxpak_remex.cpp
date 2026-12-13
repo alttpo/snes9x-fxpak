@@ -1969,13 +1969,19 @@ static uint32_t remex_watch_passed(const remex_watcher *w, uint8_t last, uint8_t
     return (d - 1 - t0) / period + 1;
 }
 
+/* Watchers sharing a b_addr share one read of b per pass; b is read again
+   only once this long has passed since, so that a frame may have been missed
+   (REMEX_WATCH_REREAD_MS). */
+const ns_t WATCH_REREAD_NS = 16 * MS;
+
 /* One evaluation pass over all watchers, in ascending wid order. Watchers
-   with the same b_addr share one read of b until an event is sent; after
-   that b is read again, so that each event's b is current when its set is
-   read, however long earlier events took. */
+   with the same b_addr share one read of b. It is read again only when
+   WATCH_REREAD_NS of MCU time have passed since the read (after long events
+   earlier in the pass), when b may have moved by more than one frame. */
 void Device::remex_watch_pass()
 {
     uint32_t cache_addr[REMEX_MAX_WATCHERS];
+    ns_t cache_time[REMEX_MAX_WATCHERS];
     uint8_t cache_val[REMEX_MAX_WATCHERS];
     uint8_t cached = 0;
     uint8_t i, j;
@@ -1989,24 +1995,28 @@ void Device::remex_watch_pass()
         if (!w->used)
             continue;
 
-        uint8_t b;
         for (j = 0; j < cached && cache_addr[j] != w->b_addr; j++)
             ;
-        if (j < cached)
-            b = cache_val[j];
-        else
+        sync();
+        if (j == cached)
         {
-            b = sram_readbyte(w->b_addr);
-            cache_addr[cached] = w->b_addr;
-            cache_val[cached++] = b;
+            cache_addr[cached++] = w->b_addr;
+            cache_time[j] = vclock;
+            cache_val[j] = sram_readbyte(w->b_addr);
         }
+        else if (vclock - cache_time[j] >= WATCH_REREAD_NS)
+        {
+            cache_time[j] = vclock;
+            cache_val[j] = sram_readbyte(w->b_addr);
+        }
+        uint8_t b = cache_val[j];
 
         if (b == w->last)
             continue;
         remex_skip_add(w, remex_watch_passed(w, w->last, b));
         w->last = b;
-        if ((b & w->mask) == w->n && remex_watch_fire(i, b))
-            cached = 0;
+        if ((b & w->mask) == w->n)
+            remex_watch_fire(i, b);
     }
 }
 

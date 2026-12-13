@@ -102,9 +102,10 @@ ring is half full, the 1 s stall timeout and DTR resets behave as on hardware. R
 straight into the transmit ring in pieces of at least 256 bytes (`CDC_TxReserve`/`CDC_TxCommit`), as
 the firmware does since `9346d85`.
 
-Watchers follow REMEX.md section 8.4 as of firmware `32dec34`: each watcher keeps the last `b` it
-saw and fires when `b` changes to a matching value; `b` is read again after every event in a pass;
-and the matching values `b` passed over since the last evaluation count as skips. So every
+Watchers follow REMEX.md section 8.4 as of firmware `1ca93c8`: each watcher keeps the last `b` it
+saw and fires when `b` changes to a matching value; watchers on the same `b` share one read per
+pass, read again only when 16 ms of device time have passed since (when a frame may have been
+missed); and the matching values `b` passed over since the last evaluation count as skips. So every
 matching frame of a counter that goes up by 1 per frame is either delivered or counted in
 `skipped`.
 
