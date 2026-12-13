@@ -481,6 +481,27 @@ static void CheckMenuStates ();
 static void ResetFrameTimer ();
 static bool LoadROM (const TCHAR *filename, const TCHAR *filename2 = NULL);
 static bool LoadROMMulti (const TCHAR *filename, const TCHAR *filename2);
+
+/* the Remex host's reset and boot requests (fxpak-remex), run on this thread
+   by S9xFxpakPoll in the message loop */
+static void FxpakReset()
+{
+	SendMessage(GUI.hWnd, WM_COMMAND, (WPARAM)(ID_FILE_RESET), (LPARAM)(NULL));
+}
+
+static bool FxpakOpenROM(const char *path)
+{
+	return LoadROM(Utf8ToWide(path));
+}
+
+static void FxpakWake()
+{
+	// GetMessage returns, and the loop polls
+	PostMessage(GUI.hWnd, WM_NULL, 0, 0);
+}
+
+static const S9xFxpakFrontend FxpakFrontend = { FxpakReset, FxpakOpenROM, FxpakWake };
+
 bool8 S9xLoadROMImage (const TCHAR *string);
 #ifdef NETPLAY_SUPPORT
 static void EnableServer (bool8 enable);
@@ -3415,6 +3436,8 @@ int WINAPI WinMain(
 	S9xUnmapAllControls();
 	S9xSetupDefaultKeymap();
 
+	S9xFxpakSetFrontend(&FxpakFrontend);
+
 	DWORD lastTime = timeGetTime();
 
     MSG msg;
@@ -3436,6 +3459,8 @@ int WINAPI WinMain(
                 TranslateMessage (&msg);
                 DispatchMessage (&msg);
             }
+
+			S9xFxpakPoll();
 
 			S9xSetSoundMute(GUI.Mute || Settings.ForcedPause || (Settings.Paused && (!Settings.FrameAdvance || GUI.FAMute)));
         }
@@ -3507,6 +3532,7 @@ int WINAPI WinMain(
 				}
 			}
 
+			S9xFxpakPoll();
 			S9xFxpakEnterMainLoop();
 			S9xMainLoop();
 			S9xFxpakLeaveMainLoop();

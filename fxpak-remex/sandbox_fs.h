@@ -115,6 +115,14 @@ class Fs
     int set_info(const Path &p, bool set_time, uint16_t fdate, uint16_t ftime, bool set_attr, uint8_t attr, uint8_t mask);
     void free_space(uint32_t &cluster_bytes, uint32_t &total, uint32_t &free_clusters);
 
+    /* $07 boot: the host path of the file at p, and its entry, as a reader
+       would open it: FR_LOCKED while a handle has it open for writing. A
+       folder gives FR_OK with AM_DIR set in e.attr. */
+    int boot_file(const Path &p, Entry &e, std::filesystem::path &host);
+    /* $04: the path of a host file inside the root, as "/a/b.sfc" (UTF-8);
+       false if it is outside, or the filesystem is off. */
+    bool path_inside(const std::filesystem::path &file, std::string &out) const;
+
     /* handles: the caller checks IDs and kinds with these first */
     bool in_use(uint8_t id) const { return id < MAX_HANDLES && handles[id].kind != K_NONE; }
     bool is_dir(uint8_t id) const { return handles[id].kind == K_DIR; }

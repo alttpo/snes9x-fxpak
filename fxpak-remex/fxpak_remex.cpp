@@ -50,6 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -236,6 +237,23 @@ void logf(const char *fmt, ...)
 
 std::mutex bus;
 std::atomic<int> bus_wanted{0};
+
+/* Console control requests ($05, $07) handed from the device thread to the
+   frontend's thread, which runs them in S9xFxpakPoll. */
+std::atomic<const S9xFxpakFrontend *> frontend{nullptr};
+std::mutex fe_mutex;
+enum FeState { FE_IDLE, FE_QUEUED, FE_TAKEN, FE_DONE };
+enum FeKind { FE_RESET, FE_BOOT };
+struct
+{
+    FeState state = FE_IDLE;
+    FeKind kind = FE_RESET;
+    std::string path;
+    bool ok = false;
+} fe;
+/* how long the frontend may take to pick a request up (it may be in a modal
+   dialog) before the device gives up on it */
+const int64_t FE_TAKE_TIMEOUT_NS = 5000000000LL;
 std::atomic<bool> host_connected{false};
 std::atomic<bool> quit{false};
 
@@ -388,6 +406,10 @@ enum remex_status
 #define REMEX_OP_HELLO         (0x01)
 #define REMEX_OP_AUTOSAVE      (0x02)
 #define REMEX_OP_SYNC_SRAM     (0x03)
+#define REMEX_OP_INFO          (0x04)
+#define REMEX_OP_RESET         (0x05)
+#define REMEX_OP_MENU_RESET    (0x06)
+#define REMEX_OP_BOOT          (0x07)
 #define REMEX_OP_SET_DEFINE    (0x10)
 #define REMEX_OP_SET_FREE      (0x11)
 #define REMEX_OP_SET_CLEAR     (0x12)
@@ -416,6 +438,11 @@ enum remex_status
 #define REMEX_OP_FS_READDIR    (0x6F)
 #define REMEX_OP_WATCH_EVENT   (0xC0)
 #define REMEX_FEATURE_FS       (0x00000001u)
+#define REMEX_FEATURE_INFO     (0x00000002u)
+#define REMEX_FEATURE_RESET    (0x00000004u)
+#define REMEX_FEATURE_MENU     (0x00000008u) /* never: an emulator has no menu */
+#define REMEX_FEATURE_BOOT     (0x00000010u)
+#define REMEX_DEVICE_NAME      "snes9x (emulated FXPAK)"
 #define REMEX_FS_MAX_RECORD    (12 + 3 * 255)
 #define REMEX_CHANNEL_OOB      (0x80)
 
@@ -579,6 +606,10 @@ class Device
     void op_hello(uint8_t op, uint8_t seq, uint16_t len);
     void op_autosave(uint8_t op, uint8_t seq, uint16_t len);
     void op_sync_sram(uint8_t op, uint8_t seq, uint16_t len);
+    void op_info(uint8_t op, uint8_t seq, uint16_t len);
+    void op_reset(uint8_t op, uint8_t seq, uint16_t len);
+    void op_boot(uint8_t op, uint8_t seq, uint16_t len);
+    int frontend_call(FeKind kind, const std::string &path);
     void op_set_define(uint8_t op, uint8_t seq, uint16_t len);
     void remex_set_free(uint8_t id);
     void op_set_free(uint8_t op, uint8_t seq, uint16_t len);
@@ -1506,7 +1537,11 @@ uint8_t Device::remex_state_flags()
 void Device::remex_send_hello(uint8_t seq, const uint8_t *nonce)
 {
     uint8_t p[20];
-    uint32_t features = sd.enabled() ? REMEX_FEATURE_FS : 0;
+    uint32_t features = REMEX_FEATURE_INFO;
+    if (sd.enabled())
+        features |= REMEX_FEATURE_FS;
+    if (frontend.load())
+        features |= REMEX_FEATURE_RESET | (sd.enabled() ? REMEX_FEATURE_BOOT : 0);
     uint32_t fwver = REMEX_FW_VERSION;
     memcpy(p, nonce, 4);
     p[4] = REMEX_VERSION;
@@ -2044,6 +2079,10 @@ void Device::remex_dispatch(uint8_t op, uint8_t seq, uint16_t len)
             case REMEX_OP_HELLO:        op_hello(op, seq, len); return;
             case REMEX_OP_AUTOSAVE:     op_autosave(op, seq, len); return;
             case REMEX_OP_SYNC_SRAM:    op_sync_sram(op, seq, len); return;
+            case REMEX_OP_INFO:         op_info(op, seq, len); return;
+            case REMEX_OP_RESET:        op_reset(op, seq, len); return;
+            case REMEX_OP_MENU_RESET:   remex_fail(op, seq, len, REMEX_NOT_AVAILABLE); return;
+            case REMEX_OP_BOOT:         op_boot(op, seq, len); return;
             case REMEX_OP_SET_DEFINE:   op_set_define(op, seq, len); return;
             case REMEX_OP_SET_FREE:     op_set_free(op, seq, len); return;
             case REMEX_OP_SET_CLEAR:    op_set_clear(op, seq, len); return;
@@ -2231,6 +2270,169 @@ void Device::remex_fs_result(uint8_t op, uint8_t seq, int r)
         remex_reply(op, seq, REMEX_BAD_PATH);
     else
         remex_reply_u8(op, seq, REMEX_IO_ERROR, (uint8_t)r);
+}
+
+/*****************************************************************************
+ * console control and device information ($04-$07, REMEX.md sections 15 and
+ * 14.2). An emulator has no menu: $06 is not offered.
+ *****************************************************************************/
+
+void Device::op_info(uint8_t op, uint8_t seq, uint16_t len)
+{
+    if (len)
+    {
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
+        return;
+    }
+    bool loaded = game_active();
+    std::string rom;
+    if (loaded)
+    {
+        std::filesystem::path file = sandbox_fs::path_from_utf8(Memory.ROMFilename);
+        if (!sd.path_inside(file, rom))
+            rom = sandbox_fs::path_to_utf8(file.filename());
+    }
+    std::string version = "snes9x " VERSION;
+    std::string name = REMEX_DEVICE_NAME;
+    std::vector<uint8_t> p(10);
+    put32(&p[0], REMEX_FW_VERSION);
+    put16(&p[4], 0); // FPGA features
+    put16(&p[6], 0); // config
+    p[8] = loaded ? 0x01 : 0;
+    p[9] = 0;
+    p.push_back((uint8_t)version.size());
+    p.insert(p.end(), version.begin(), version.end());
+    p.push_back((uint8_t)name.size());
+    p.insert(p.end(), name.begin(), name.end());
+    p.push_back(rom.size() & 0xFF);
+    p.push_back((rom.size() >> 8) & 0xFF);
+    p.insert(p.end(), rom.begin(), rom.end());
+    if (!remex_tx_header(op, seq, REMEX_OK, (uint16_t)p.size()))
+        remex_tx(p.data(), (uint32_t)p.size());
+}
+
+/* Queue a request for the frontend and wait for it, keeping the USB side
+   going as the firmware's interrupt does while its main loop is busy.
+   REMEX_OK, REMEX_IO_ERROR (the frontend failed), or REMEX_BUSY (it did not
+   pick the request up in time). */
+int Device::frontend_call(FeKind kind, const std::string &path)
+{
+    const S9xFxpakFrontend *f = frontend.load();
+    {
+        std::lock_guard<std::mutex> l(fe_mutex);
+        fe.state = FE_QUEUED;
+        fe.kind = kind;
+        fe.path = path;
+        fe.ok = false;
+    }
+    if (f->wake)
+        f->wake();
+    ns_t start = wall_ns();
+    for (;;)
+    {
+        {
+            std::lock_guard<std::mutex> l(fe_mutex);
+            if (fe.state == FE_DONE)
+            {
+                fe.state = FE_IDLE;
+                return fe.ok ? REMEX_OK : REMEX_IO_ERROR;
+            }
+            if (fe.state == FE_QUEUED && (wall_ns() - start > FE_TAKE_TIMEOUT_NS || quit.load()))
+            {
+                fe.state = FE_IDLE;
+                return REMEX_BUSY;
+            }
+        }
+        if (reset_requested)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        else
+            mcu_sleep(1 * MS);
+    }
+}
+
+void Device::op_reset(uint8_t op, uint8_t seq, uint16_t len)
+{
+    if (len)
+    {
+        remex_fail(op, seq, len, REMEX_BAD_LENGTH);
+        return;
+    }
+    if (!frontend.load() || !game_active())
+    {
+        remex_reply(op, seq, REMEX_NOT_AVAILABLE);
+        return;
+    }
+    // done before the response, so requests after it see the reset console
+    int st = frontend_call(FE_RESET, std::string());
+    logf("$05 reset%s", st == REMEX_OK ? "" : ": the frontend did not take it");
+    remex_reply(op, seq, st == REMEX_OK ? REMEX_OK : REMEX_BUSY);
+}
+
+void Device::op_boot(uint8_t op, uint8_t seq, uint16_t len)
+{
+    using namespace sandbox_fs;
+
+    if (!frontend.load() || !sd.enabled())
+    {
+        remex_fail(op, seq, len, REMEX_NOT_AVAILABLE);
+        return;
+    }
+    std::vector<uint8_t> pl(len);
+    if (len && remex_rx(pl.data(), len))
+        return;
+    FsReq q{pl.data(), len};
+    uint8_t flags = q.u8();
+    const uint8_t *path = nullptr;
+    uint16_t plen = 0;
+    q.path(path, plen);
+    if (!q.end())
+    {
+        remex_reply(op, seq, REMEX_BAD_LENGTH);
+        return;
+    }
+    Path comps;
+    if (!check_path(path, plen, comps) || comps.empty())
+    {
+        remex_reply(op, seq, REMEX_BAD_PATH);
+        return;
+    }
+    if (flags)
+    {
+        remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+        return;
+    }
+    Entry e;
+    std::filesystem::path host;
+    int r = sd.boot_file(comps, e, host);
+    // as the firmware: a folder or a name without an extension, then the
+    // open (FR_NO_FILE, FR_LOCKED), then an empty file
+    if ((r == FR_OK || r == FR_LOCKED) && ((e.attr & AM_DIR) || comps.back().find('.') == std::string::npos))
+    {
+        remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+        return;
+    }
+    if (r != FR_OK)
+    {
+        remex_fs_result(op, seq, r);
+        return;
+    }
+    if (!e.size)
+    {
+        remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+        return;
+    }
+    logf("$07 boot %s", path_to_utf8(host).c_str());
+    int st = frontend_call(FE_BOOT, path_to_utf8(host));
+    if (st == REMEX_IO_ERROR)
+    {
+        logf("$07 boot: the emulator could not load it");
+        remex_reply_u8(op, seq, REMEX_IO_ERROR, FR_INT_ERR);
+        return;
+    }
+    // a new game: the auto-save state starts again
+    diffcount = samecount = didnotsave = sram_offset = 0;
+    sram_crc = sram_crc_old = 0;
+    remex_reply(op, seq, st);
 }
 
 void Device::op_fs(uint8_t op, uint8_t seq, uint16_t len)
@@ -2762,6 +2964,38 @@ void S9xFxpakDeinit(void)
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif
+}
+
+void S9xFxpakSetFrontend(const S9xFxpakFrontend *fe)
+{
+    frontend.store(fe);
+}
+
+void S9xFxpakPollSlow(void)
+{
+    const S9xFxpakFrontend *f = frontend.load();
+    FeKind kind;
+    std::string path;
+    {
+        std::lock_guard<std::mutex> l(fe_mutex);
+        if (fe.state != FE_QUEUED || !f)
+            return;
+        fe.state = FE_TAKEN;
+        kind = fe.kind;
+        path = fe.path;
+    }
+    bool ok = true;
+    {
+        // the device thread is waiting; keep it off cart memory anyway
+        std::lock_guard<std::mutex> g(bus);
+        if (kind == FE_RESET)
+            f->reset();
+        else
+            ok = f->open_rom(path.c_str());
+    }
+    std::lock_guard<std::mutex> l(fe_mutex);
+    fe.ok = ok;
+    fe.state = FE_DONE;
 }
 
 void S9xFxpakEnterMainLoopSlow(void)

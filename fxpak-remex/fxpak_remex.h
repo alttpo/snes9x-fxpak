@@ -25,6 +25,25 @@ extern bool S9xFxpakEnabled;
 void S9xFxpakInit(void);
 void S9xFxpakDeinit(void);
 
+/* What the frontend does for the host's console control requests (REMEX.md
+   section 15): $05 reset and $07 boot. The device thread queues a request,
+   and S9xFxpakPoll, called from the frontend's own thread, runs it there.
+   Without a frontend the device does not offer them. */
+struct S9xFxpakFrontend
+{
+    /* Soft reset, as the frontend's Reset command. */
+    void (*reset)(void);
+    /* Open the ROM file at path (UTF-8), as the frontend's Open command,
+       saving the current game's SRAM first. True if it loaded. */
+    bool (*open_rom)(const char *path);
+    /* Optional: make the frontend call S9xFxpakPoll soon, from any thread
+       (for a frontend that sleeps in its event loop while paused). */
+    void (*wake)(void);
+};
+/* fe must stay valid. Call after S9xFxpakInit. */
+void S9xFxpakSetFrontend(const S9xFxpakFrontend *fe);
+void S9xFxpakPollSlow(void);
+
 void S9xFxpakEnterMainLoopSlow(void);
 void S9xFxpakLeaveMainLoopSlow(void);
 void S9xFxpakScanlineSlow(int32 master_cycles);
@@ -54,6 +73,10 @@ static inline uint16 S9xFxpakNmi(uint16 vector) { return S9xFxpakEnabled ? S9xFx
 /* SNES reset: leaves the exec hook and restarts the hook hold-off. */
 static inline void S9xFxpakReset(void) { if (S9xFxpakEnabled) S9xFxpakResetSlow(); }
 
+/* Run a queued console control request. Call often from the frontend's own
+   thread, outside S9xMainLoop, also while paused or with no ROM loaded. */
+static inline void S9xFxpakPoll(void) { if (S9xFxpakEnabled) S9xFxpakPollSlow(); }
+
 #else
 
 static inline void S9xFxpakEnterMainLoop(void) {}
@@ -63,6 +86,7 @@ static inline bool S9xFxpakGetPPU(uint16, uint8 &) { return false; }
 static inline bool S9xFxpakSetPPU(uint16, uint8) { return false; }
 static inline uint16 S9xFxpakNmi(uint16 vector) { return vector; }
 static inline void S9xFxpakReset(void) {}
+static inline void S9xFxpakPoll(void) {}
 
 #endif
 

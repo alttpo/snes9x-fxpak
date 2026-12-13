@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <iterator>
 #include <system_error>
 
 #include <fcntl.h>
@@ -711,6 +712,44 @@ void Fs::free_space(uint32_t &cluster_bytes, uint32_t &total, uint32_t &free_clu
         return;
     total = (uint32_t)std::min<uintmax_t>(si.capacity / CLUSTER_BYTES, 0xFFFFFFFFu);
     free_clusters = (uint32_t)std::min<uintmax_t>(si.available / CLUSTER_BYTES, 0xFFFFFFFFu);
+}
+
+int Fs::boot_file(const Path &p, Entry &e, fs::path &host)
+{
+    bool is_dir;
+    int r = resolve(p, p.size(), host, is_dir);
+    if (r != FR_OK)
+        return r;
+    if (!entry_for(host, path_to_utf8(host.filename()), e))
+        return FR_NO_FILE;
+    if (is_dir)
+        return FR_OK;
+    int readers, writers;
+    lock_state(lock_key(host), readers, writers);
+    return writers ? FR_LOCKED : FR_OK;
+}
+
+bool Fs::path_inside(const fs::path &file, std::string &out) const
+{
+    if (!on)
+        return false;
+    std::error_code ec;
+    fs::path c = fs::weakly_canonical(file, ec);
+    if (ec)
+        return false;
+    auto f = c.begin();
+    for (auto r = root.begin(); r != root.end(); ++r, ++f)
+    {
+        // a trailing separator of the root gives an empty last element
+        if (r->empty() && std::next(r) == root.end())
+            break;
+        if (f == c.end() || *f != *r)
+            return false;
+    }
+    out.clear();
+    for (; f != c.end(); ++f)
+        out += "/" + path_to_utf8(*f);
+    return !out.empty();
 }
 
 int Fs::open_file(uint8_t id, const Path &p, uint8_t mode, uint32_t &size)

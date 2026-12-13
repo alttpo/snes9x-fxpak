@@ -59,6 +59,24 @@ The device gives no access outside that folder (REMEX.md section 14.1). The code
 The device listens on 127.0.0.1 only, so any program that could connect to it already runs as the
 user. Swapping folders for links while a request runs is not defended against beyond these checks.
 
+## Console control and device information
+
+REMEX.md section 15 (as section 14.2 describes it for an emulator):
+
+- `$04` device information: the emulator's version, `snes9x (emulated FXPAK)`, and the loaded ROM's
+  path inside the SD folder (or just its file name when it lies outside), or nothing with no ROM.
+- `$05` reset: a soft reset, as the Reset menu command. `NOT_AVAILABLE` with no ROM loaded.
+- `$06` return to the menu: not offered (hello `features` bit 3 clear); an emulator has no menu.
+- `$07` boot: opens a ROM file from the SD folder as the Open command does (the current game's
+  SRAM is saved first). Only with `SNES9X_FXPAK_SD_ROOT` set.
+
+The device thread cannot load ROMs or reset the SNES itself: it queues the request, and the
+frontend runs it on its own thread from `S9xFxpakPoll()`, which it calls from its idle loop (GTK) or
+message loop (win32). A frontend registers how to do it with `S9xFxpakSetFrontend()`. The device
+answers after the frontend has acted, so requests that follow see the new state; if the frontend
+does not pick the request up within 5 s (for example while a modal dialog is open), the answer is
+`BUSY` and nothing happens.
+
 FAT behaviour, so that hosts see what the FXPAK does:
 
 - Names keep the case they were created with; a rename that changes only the case works.

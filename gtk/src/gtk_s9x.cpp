@@ -82,6 +82,20 @@ int main(int argc, char *argv[])
     S9xFxpakInit();
 
     top_level = new Snes9xWindow(gui_config);
+
+    // the host's reset and boot requests, run from idle_func
+    static const S9xFxpakFrontend fxpak_frontend = {
+        [] { S9xSoftReset(); },
+        [](const char *path) -> bool {
+            Settings.Multi = false;
+            if (S9xOpenROM(path))
+                return false;
+            top_level->unpause_from_user();
+            return true;
+        },
+        nullptr,
+    };
+    S9xFxpakSetFrontend(&fxpak_frontend);
 #ifdef GDK_WINDOWING_X11
     if (!is_x11())
         XInitThreads();
@@ -356,6 +370,7 @@ static bool idle_func()
 {
     check_pointer_timer();
     S9xProcessEvents(true);
+    S9xFxpakPoll();
 
     if (Settings.Paused)
     {
