@@ -2386,6 +2386,10 @@ LRESULT CALLBACK WinProc(
 			DialogBox(g_hInst, MAKEINTRESOURCE(IDD_ROM_INFO), hWnd, DlgInfoProc);
 			RestoreSNESDisplay ();
 			break;
+		case ID_FILE_FXPAK_SD_FOLDER:
+			if (*S9xFxpakSDFolder())
+				ShellExecuteW(hWnd, L"open", Utf8ToWide(S9xFxpakSDFolder()), NULL, NULL, SW_SHOWNORMAL);
+			break;
 		default:
 			if ((wParam & 0xffff) >= 0xFF00)
 			{
@@ -3437,6 +3441,9 @@ int WINAPI WinMain(
 	S9xSetupDefaultKeymap();
 
 	S9xFxpakSetFrontend(&FxpakFrontend);
+	// the emulated FXPAK's SD card, while it runs: File > Open FXPAK SD Card Folder
+	if (*S9xFxpakSDFolder())
+		InsertMenu(GUI.hMenu, IDM_ROM_INFO, MF_BYCOMMAND | MF_STRING, ID_FILE_FXPAK_SD_FOLDER, TEXT("Open FXPAK SD Card Folder"));
 
 	DWORD lastTime = timeGetTime();
 

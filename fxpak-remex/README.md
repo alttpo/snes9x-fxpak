@@ -30,16 +30,44 @@ The sd2snes repo's `utils/remextest.py tcp:127.0.0.1:24940` runs the protocol ch
 
 ## SD card (filesystem opcodes)
 
-The filesystem opcodes `$60`–`$6F` (REMEX.md section 10) are served from one folder on the computer,
-which stands in for the FXPAK's SD card:
+The filesystem opcodes `$60`–`$6F` (REMEX.md section 10) are served from a virtual SD card: a folder
+in snes9x's own per-user storage, created the first time the device starts.
 
-    SNES9X_FXPAK_PORT=24940 SNES9X_FXPAK_SD_ROOT=~/fxpak-sd snes9x-gtk game.sfc
+| Frontend | Card folder |
+|---|---|
+| GTK (Linux, macOS) | `fxpak-sd` in the config folder: `$XDG_CONFIG_HOME/snes9x/fxpak-sd`, or `~/.config/snes9x/fxpak-sd` |
+| win32 | `fxpak-sd` in snes9x's folder, or `%APPDATA%\Snes9x\fxpak-sd` when snes9x's folder cannot be written |
 
-Put the ROMs, MSU-1 files and anything else a host should see there. The folder is resolved once at
-startup (it may be a link) and must exist. With the variable unset, or set to something that is not
-a folder, the filesystem is off: hello's `features` bit 0 is clear and `$60`–`$6F` answer
-`NOT_AVAILABLE`. The device never falls back to another folder, such as the ROM's or the current
-one.
+Put the ROMs, MSU-1 files and anything else a host should see there. **File > Open FXPAK SD Card
+Folder** opens it in the file manager; the item is there while the device runs.
+
+The card holds at most 32 GiB of files by default. A setting changes that, in MiB:
+
+| Frontend | Setting |
+|---|---|
+| GTK | `SDCardCapacityMiB` in section `[FXPAK]` of `snes9x.conf` |
+| win32 | `FXPAKSDCardCapacityMiB` in section `[Settings\Win]` of `snes9x.conf` |
+
+The capacity works as on a card of that size, in 32 KiB clusters:
+
+- `$61` reports the capacity as the card's size, and as free what the folder's files leave of it.
+  Every regular file in the folder counts, rounded up to whole clusters; folders count nothing.
+  Free space is never more than the host volume has free.
+- A `$6B` write that would grow the files past the capacity stops there with `DISK_FULL`, as on a
+  full card. Overwriting, and growing within a file's last cluster, still work.
+- With a capacity below what the folder already holds, the card reports no free space and files
+  cannot grow. Nothing is deleted.
+- The device counts the folder's files again for each `$61`, each open for writing, and before it
+  refuses a write, so files copied in or removed by hand count from then on.
+
+Two environment variables override this, for tests:
+
+    SNES9X_FXPAK_PORT=24940 SNES9X_FXPAK_SD_ROOT=/tmp/card SNES9X_FXPAK_SD_MIB=16 snes9x-gtk
+
+`SNES9X_FXPAK_SD_ROOT` serves another folder instead; it must exist, and is resolved once at startup
+(it may be a link). `SNES9X_FXPAK_SD_MIB` sets the capacity. If the folder cannot be used, the
+filesystem is off: hello's `features` bit 0 is clear and `$60`–`$6F` answer `NOT_AVAILABLE`. The
+device never falls back to another folder, such as the ROM's or the current one.
 
 The device gives no access outside that folder (REMEX.md section 14.1). The code is in
 `sandbox_fs.cpp`, apart from the protocol port so that it can be reviewed on its own:
@@ -68,7 +96,7 @@ REMEX.md section 15 (as section 14.2 describes it for an emulator):
 - `$05` reset: a soft reset, as the Reset menu command. `NOT_AVAILABLE` with no ROM loaded.
 - `$06` return to the menu: not offered (hello `features` bit 3 clear); an emulator has no menu.
 - `$07` boot: opens a ROM file from the SD folder as the Open command does (the current game's
-  SRAM is saved first). Only with `SNES9X_FXPAK_SD_ROOT` set.
+  SRAM is saved first). Only while the filesystem is on.
 
 The device thread cannot load ROMs or reset the SNES itself: it queues the request, and the
 frontend runs it on its own thread from `S9xFxpakPoll()`, which it calls from its idle loop (GTK) or
@@ -88,7 +116,7 @@ FAT behaviour, so that hosts see what the FXPAK does:
   archive.
 - Locking among handles as FatFs's `_FS_LOCK`: many readers or one writer per file, and no removing
   or renaming an open file or folder (`FR_LOCKED`).
-- Free space is the host volume's, in 32 KiB clusters.
+- Free space is the card's, as above, in 32 KiB clusters.
 - Limits as the firmware plans them: 8 handles, 2 open files, 2 open folders, `max_path` 255,
   `max_io` 4096, `max_crc` 65536.
 - While a game runs, at most one filesystem request per pass of the main loop.
@@ -107,8 +135,10 @@ SD card timing is not modelled unless set: `SNES9X_FXPAK_SD_NS` is the time each
 (`$61`–`$6F`) takes on the card, and `SNES9X_FXPAK_SD_BYTE_NS` the time per byte read, written or
 checksummed. The MCU is blocked meanwhile, as on hardware; the USB interrupt runs.
 
-`remextest.py tcp:127.0.0.1:24940 --fs --fs-root ~/fxpak-sd` runs the filesystem checks, including
-links that try to reach outside the folder. `sandbox_fs_test.cpp` tests the containment rules on
+`remextest.py tcp:127.0.0.1:24940 --fs --fs-root DIR` runs the filesystem checks, including links
+that try to reach outside the folder DIR (the card folder). With a small card
+(`SNES9X_FXPAK_SD_MIB=16`), `--fs-full` also fills it and checks `DISK_FULL`, and that files put
+into DIR count against the capacity. `sandbox_fs_test.cpp` tests the containment rules on
 their own (build instructions at its top).
 
 ## What is modelled

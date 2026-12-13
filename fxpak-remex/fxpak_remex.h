@@ -8,8 +8,10 @@
   real device. See fxpak-remex/README.md.
 
   Enabled by setting SNES9X_FXPAK_PORT to a TCP port number before starting
-  snes9x. SNES9X_FXPAK_SD_ROOT names the folder served as the SD card for the
-  filesystem opcodes (sandbox_fs.h); without it they are off.
+  snes9x. The filesystem opcodes are served from a virtual SD card: a folder
+  in the frontend's per-user storage (S9xFxpakSetSDCard; sandbox_fs.h).
+  SNES9X_FXPAK_SD_ROOT names another folder instead, and SNES9X_FXPAK_SD_MIB
+  another capacity (for tests).
 \*****************************************************************************/
 
 #ifndef FXPAK_REMEX_H
@@ -17,12 +19,23 @@
 
 #include "port.h"
 
+/* the SD card's capacity when the frontend sets none: 32 GiB */
+#define S9X_FXPAK_SD_DEFAULT_MIB 32768
+
 #ifdef FXPAK_REMEX
 
 extern bool S9xFxpakEnabled;
 
+/* The SD card: folder (UTF-8) is created on first use; the card holds at
+   most capacity_mib MiB of files (0: S9X_FXPAK_SD_DEFAULT_MIB). Call before
+   S9xFxpakInit. Without a folder, the filesystem is off unless
+   SNES9X_FXPAK_SD_ROOT is set. */
+void S9xFxpakSetSDCard(const char *folder, uint32 capacity_mib);
 /* Start the device if SNES9X_FXPAK_PORT is set. Call once, after Memory.Init(). */
 void S9xFxpakInit(void);
+/* The folder the running device serves as its SD card (UTF-8), for the
+   frontend to show the user; empty when the device or its filesystem is off. */
+const char *S9xFxpakSDFolder(void);
 void S9xFxpakDeinit(void);
 
 /* What the frontend does for the host's console control requests (REMEX.md

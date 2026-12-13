@@ -241,6 +241,12 @@ std::atomic<int> bus_wanted{0};
 /* Console control requests ($05, $07) handed from the device thread to the
    frontend's thread, which runs them in S9xFxpakPoll. */
 std::atomic<const S9xFxpakFrontend *> frontend{nullptr};
+
+/* the frontend's card folder and capacity (S9xFxpakSetSDCard), and the
+   folder in use once the device runs (UTF-8) */
+std::string sd_card_folder;
+uint32_t sd_card_mib = 0;
+std::string sd_folder_in_use;
 std::mutex fe_mutex;
 enum FeState { FE_IDLE, FE_QUEUED, FE_TAKEN, FE_DONE };
 enum FeKind { FE_RESET, FE_BOOT };
@@ -484,8 +490,10 @@ class Device
     explicit Device(uint16_t port) : port(port) {}
 
     bool listen_host();
-    /* Serve the filesystem opcodes from this folder. */
-    bool set_sd_root(const char *dir);
+    /* Serve the filesystem opcodes from this folder, a card of capacity
+       bytes (0: the host volume's size). what names the folder's origin
+       in messages; create makes the folder if it is missing. */
+    bool set_sd_root(const char *dir, const char *what, bool create, uint64_t capacity);
     void run();
     void close_all();
 
@@ -2188,15 +2196,25 @@ void Device::remex_service()
  * IDs, paths, other arguments.
  *****************************************************************************/
 
-bool Device::set_sd_root(const char *dir)
+bool Device::set_sd_root(const char *dir, const char *what, bool create, uint64_t capacity)
 {
     std::string err;
-    if (!sd.init(dir, err))
+    if (create)
     {
-        logf("filesystem: SNES9X_FXPAK_SD_ROOT=%s: %s; the filesystem is off", dir, err.c_str());
+        std::error_code ec;
+        std::filesystem::create_directories(sandbox_fs::path_from_utf8(dir), ec);
+        if (ec)
+            err = ec.message();
+    }
+    if (!err.empty() || !sd.init(dir, err))
+    {
+        logf("filesystem: %s%s: %s; the filesystem is off", what, dir, err.c_str());
         return false;
     }
-    logf("filesystem: serving %s as the SD card", sandbox_fs::path_to_utf8(sd.root_path()).c_str());
+    sd.set_capacity(capacity);
+    sd_folder_in_use = sandbox_fs::path_to_utf8(sd.root_path());
+    logf("filesystem: serving %s as an SD card of %llu MiB", sd_folder_in_use.c_str(),
+         (unsigned long long)(capacity >> 20));
     return true;
 }
 
@@ -2936,11 +2954,20 @@ void S9xFxpakInit(void)
         device.reset();
         return;
     }
+    // the SD card: the frontend's folder, or SNES9X_FXPAK_SD_ROOT (which
+    // must exist), of the frontend's capacity or SNES9X_FXPAK_SD_MIB
+    uint64_t mib = sd_card_mib ? sd_card_mib : S9X_FXPAK_SD_DEFAULT_MIB;
+    const char *m = getenv("SNES9X_FXPAK_SD_MIB");
+    if (m && *m && strtoull(m, nullptr, 10) > 0)
+        mib = strtoull(m, nullptr, 10);
+    mib = std::min<uint64_t>(mib, (uint64_t)0xFFFFFFFF * sandbox_fs::CLUSTER_BYTES >> 20);
     const char *root = getenv("SNES9X_FXPAK_SD_ROOT");
     if (root && *root)
-        device->set_sd_root(root);
+        device->set_sd_root(root, "SNES9X_FXPAK_SD_ROOT=", false, mib << 20);
+    else if (!sd_card_folder.empty())
+        device->set_sd_root(sd_card_folder.c_str(), "card folder ", true, mib << 20);
     else
-        logf("filesystem: off (set SNES9X_FXPAK_SD_ROOT to a folder to serve it as the SD card)");
+        logf("filesystem: off (no card folder; set SNES9X_FXPAK_SD_ROOT to a folder to serve it as the SD card)");
     logf("timing: %lld ns/byte read, %lld ns/byte write, %lld ns/access, USB %.2f MB/s",
          (long long)P.read_byte_ns, (long long)P.write_byte_ns, (long long)P.access_setup_ns,
          USB_PKT * 1e3 / P.usb_packet_ns);
@@ -2949,6 +2976,17 @@ void S9xFxpakInit(void)
     quit.store(false);
     device_thread = std::thread([] { device->run(); });
     std::atexit(S9xFxpakDeinit);
+}
+
+void S9xFxpakSetSDCard(const char *folder, uint32 capacity_mib)
+{
+    sd_card_folder = folder ? folder : "";
+    sd_card_mib = capacity_mib;
+}
+
+const char *S9xFxpakSDFolder(void)
+{
+    return sd_folder_in_use.c_str();
 }
 
 void S9xFxpakDeinit(void)
@@ -2960,6 +2998,7 @@ void S9xFxpakDeinit(void)
         device_thread.join();
     device->close_all();
     device.reset();
+    sd_folder_in_use.clear();
     S9xFxpakEnabled = false;
 #ifdef _WIN32
     timeEndPeriod(1);

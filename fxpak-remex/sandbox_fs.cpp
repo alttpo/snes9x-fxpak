@@ -702,16 +702,58 @@ int Fs::set_info(const Path &p, bool set_time, uint16_t fdate, uint16_t ftime, b
     return FR_OK;
 }
 
+static uint64_t clusters(uint64_t bytes)
+{
+    return (bytes + CLUSTER_BYTES - 1) / CLUSTER_BYTES;
+}
+
+/* The clusters of the files under dir, as the device sees them: links and
+   special files are not followed or counted. */
+static uint64_t count_dir(const fs::path &dir, int depth)
+{
+    uint64_t n = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    {
+        bool is_dir;
+        if (!usable(it->path(), is_dir))
+            continue;
+        if (is_dir)
+        {
+            if (depth < 64)
+                n += count_dir(it->path(), depth + 1);
+            continue;
+        }
+        std::error_code sec;
+        uintmax_t size = fs::file_size(it->path(), sec);
+        if (!sec)
+            n += clusters(size);
+    }
+    return n;
+}
+
+void Fs::count_used()
+{
+    if (capacity)
+        used = count_dir(root, 0);
+}
+
 void Fs::free_space(uint32_t &cluster_bytes, uint32_t &total, uint32_t &free_clusters)
 {
     std::error_code ec;
     fs::space_info si = fs::space(root, ec);
     cluster_bytes = CLUSTER_BYTES;
     total = free_clusters = 0;
-    if (ec)
-        return;
-    total = (uint32_t)std::min<uintmax_t>(si.capacity / CLUSTER_BYTES, 0xFFFFFFFFu);
-    free_clusters = (uint32_t)std::min<uintmax_t>(si.available / CLUSTER_BYTES, 0xFFFFFFFFu);
+    uint64_t host_total = ec ? 0 : si.capacity / CLUSTER_BYTES;
+    uint64_t host_free = ec ? 0 : si.available / CLUSTER_BYTES;
+    if (capacity)
+    {
+        count_used();
+        host_total = capacity;
+        host_free = std::min(host_free, room());
+    }
+    total = (uint32_t)std::min<uint64_t>(host_total, 0xFFFFFFFFu);
+    free_clusters = (uint32_t)std::min<uint64_t>(host_free, 0xFFFFFFFFu);
 }
 
 int Fs::boot_file(const Path &p, Entry &e, fs::path &host)
@@ -812,6 +854,8 @@ int Fs::open_file(uint8_t id, const Path &p, uint8_t mode, uint32_t &size)
     h.written = !exists || disp == 2;
     h.key = lock_key(hp);
     size = h.size;
+    if (write)
+        count_used();
     return FR_OK;
 }
 
@@ -895,22 +939,36 @@ int Fs::write(uint8_t id, uint32_t offset, const uint8_t *buf, uint32_t n, uint3
 {
     Handle &h = handles[id];
     put = 0;
+    // the card's capacity: the file may grow into the free clusters only
+    bool full = false;
+    uint64_t end = (uint64_t)offset + n, have = clusters(h.size);
+    if (capacity && end > h.size && clusters(end) - have > room())
+    {
+        count_used(); // files may have been removed since
+        if (clusters(end) - have > room())
+        {
+            uint64_t limit = (have + room()) * CLUSTER_BYTES;
+            n = limit > offset ? (uint32_t)std::min<uint64_t>(n, limit - offset) : 0;
+            full = true;
+        }
+    }
+    int r = full ? RES_DISK_FULL : FR_OK;
     while (put < n)
     {
         long long k = os_pwrite(h.fd, buf + put, n - put, (uint64_t)offset + put);
         if (k <= 0)
         {
-            int r = k < 0 ? map_errno(errno) : RES_DISK_FULL;
-            if (put)
-                h.written = true;
-            h.size = std::max<uint32_t>(h.size, offset + put);
-            return r;
+            r = k < 0 ? map_errno(errno) : RES_DISK_FULL;
+            break;
         }
         put += (uint32_t)k;
     }
-    h.written = true;
-    h.size = std::max<uint32_t>(h.size, offset + put);
-    return FR_OK;
+    if (put)
+        h.written = true;
+    uint32_t size = std::max<uint32_t>(h.size, offset + put);
+    used += clusters(size) - have;
+    h.size = size;
+    return r;
 }
 
 int Fs::flush(uint8_t id)
@@ -924,6 +982,8 @@ int Fs::truncate(uint8_t id, uint32_t size)
     int r = os_truncate(h.fd, size);
     if (r == FR_OK)
     {
+        uint64_t freed = clusters(h.size) - clusters(size);
+        used = used > freed ? used - freed : 0;
         h.size = size;
         h.written = true;
     }

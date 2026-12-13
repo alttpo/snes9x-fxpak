@@ -17,6 +17,7 @@
 #include "apu/apu.h"
 #include "netplay.h"
 #include "controls.h"
+#include "fxpak-remex/fxpak_remex.h"
 
 namespace fs = std::filesystem;
 
@@ -145,6 +146,7 @@ int Snes9xConfig::load_defaults()
     netplay_last_rom.clear();
     netplay_last_host.clear();
     netplay_last_port = 6096;
+    fxpak_sd_capacity_mib = S9X_FXPAK_SD_DEFAULT_MIB;
     modal_dialogs = true;
     current_save_slot = 0;
     S9xCheatsEnable();
@@ -314,6 +316,9 @@ int Snes9xConfig::save_config_file()
     outint("LastUsedPort", netplay_last_port);
     outstring("LastUsedROM", netplay_last_rom);
     outstring("LastUsedHost", netplay_last_host);
+
+    section = "FXPAK";
+    outint("SDCardCapacityMiB", fxpak_sd_capacity_mib, "Size of the emulated FXPAK's SD card (the fxpak-sd folder here), in MiB. Default: 32768");
 
     section = "Behavior";
     outbool("PauseEmulationWhenFocusLost", pause_emulation_on_switch);
@@ -540,6 +545,11 @@ int Snes9xConfig::load_config_file()
     inint("LastUsedPort", netplay_last_port);
     instr("LastUsedROM", netplay_last_rom);
     instr("LastUsedHost", netplay_last_host);
+
+    section = "FXPAK";
+    inint("SDCardCapacityMiB", fxpak_sd_capacity_mib);
+    if (fxpak_sd_capacity_mib <= 0)
+        fxpak_sd_capacity_mib = S9X_FXPAK_SD_DEFAULT_MIB;
 
     section = "Behavior";
     inbool("PauseEmulationWhenFocusLost", pause_emulation_on_switch);

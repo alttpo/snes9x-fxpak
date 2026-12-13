@@ -229,6 +229,68 @@ int main()
         CHECK(cb == CLUSTER_BYTES && total > 0 && free_c <= total);
     }
 
+    {
+        // a card of 4 clusters
+        fs::path card = tmp / "card";
+        fs::create_directories(card / "d");
+        write_file(card / "d" / "one.bin", std::string(CLUSTER_BYTES + 1, 'x')); // 2 clusters
+#ifndef _WIN32
+        // links are not counted
+        fs::create_symlink(outside / "secret.txt", card / "link.txt");
+        fs::create_directory_symlink(tmp / "root", card / "linkdir");
+#endif
+        Fs sd;
+        std::string err;
+        CHECK(sd.init(path_to_utf8(card), err));
+        sd.set_capacity(4 * CLUSTER_BYTES);
+        uint32_t cb, total, free_c;
+        sd.free_space(cb, total, free_c);
+        CHECK(cb == CLUSTER_BYTES && total == 4 && free_c == 2);
+
+        uint32_t size, put;
+        std::string data(CLUSTER_BYTES, 'y');
+        const uint8_t *b = (const uint8_t *)data.data();
+        CHECK(sd.open_file(0, P("/two.bin"), 2 | (1 << 2), size) == FR_OK);
+        CHECK(sd.write(0, 0, b, 100, put) == FR_OK && put == 100);
+        // growing within the last cluster
+        CHECK(sd.write(0, 100, b, CLUSTER_BYTES - 100, put) == FR_OK && put == CLUSTER_BYTES - 100);
+        // a write that passes the capacity stops at it
+        CHECK(sd.write(0, CLUSTER_BYTES - 10, b, 1000, put) == FR_OK); // ends in cluster 2: still fits
+        CHECK(sd.write(0, 990 + CLUSTER_BYTES, b, CLUSTER_BYTES, put) == RES_DISK_FULL &&
+              put == CLUSTER_BYTES - 990 && sd.file_size(0) == 2 * CLUSTER_BYTES);
+        CHECK(sd.write(0, 2 * CLUSTER_BYTES, b, 1, put) == RES_DISK_FULL && put == 0);
+        // overwriting is not growth
+        CHECK(sd.write(0, 0, b, 1000, put) == FR_OK && put == 1000);
+        sd.free_space(cb, total, free_c);
+        CHECK(total == 4 && free_c == 0);
+        // truncating frees clusters
+        CHECK(sd.truncate(0, CLUSTER_BYTES) == FR_OK);
+        CHECK(sd.write(0, CLUSTER_BYTES, b, 10, put) == FR_OK && put == 10);
+        sd.free_space(cb, total, free_c);
+        CHECK(free_c == 0);
+        CHECK(sd.truncate(0, 1) == FR_OK);
+        sd.free_space(cb, total, free_c);
+        CHECK(free_c == 1);
+        // removing a file outside the device frees its clusters
+        fs::remove(card / "d" / "one.bin");
+        std::string two(2 * CLUSTER_BYTES, 'z');
+        CHECK(sd.write(0, 1, (const uint8_t *)two.data(), (uint32_t)two.size(), put) == FR_OK && put == two.size());
+        sd.close_all();
+        sd.free_space(cb, total, free_c);
+        CHECK(free_c == 1);
+
+        // a capacity below what is stored: no free space, no growth, nothing deleted
+        sd.set_capacity(1 * CLUSTER_BYTES);
+        sd.free_space(cb, total, free_c);
+        CHECK(total == 1 && free_c == 0);
+        CHECK(sd.open_file(0, P("/two.bin"), 2, size) == FR_OK && size == 2 * CLUSTER_BYTES + 1);
+        CHECK(sd.write(0, 0, b, 10, put) == FR_OK && put == 10);
+        CHECK(sd.write(0, size, b, CLUSTER_BYTES, put) == RES_DISK_FULL && put == CLUSTER_BYTES - 1);
+        CHECK(sd.write(0, 3 * CLUSTER_BYTES, b, 1, put) == RES_DISK_FULL && put == 0);
+        sd.close_all();
+        CHECK(fs::file_size(card / "two.bin") == 3 * CLUSTER_BYTES);
+    }
+
     std::error_code ec;
     fs::remove_all(tmp, ec);
     if (failures)

@@ -388,7 +388,7 @@ add_executable(sourcify src/sourcify.c)
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gtk_snes9x_ui.cpp
     COMMAND sourcify ${CMAKE_CURRENT_SOURCE_DIR}/src/snes9x.ui ${CMAKE_CURRENT_BINARY_DIR}/gtk_snes9x_ui.cpp snes9x_ui
-    DEPENDS sourcify)
+    DEPENDS sourcify ${CMAKE_CURRENT_SOURCE_DIR}/src/snes9x.ui)
 
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/mini_icon.cpp

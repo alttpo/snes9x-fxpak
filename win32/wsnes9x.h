@@ -276,6 +276,9 @@ struct sGUI {
     unsigned int rewindGranularity;
 
 	bool AddToRegistry;
+
+	// the emulated FXPAK's SD card size, in MiB (fxpak-remex)
+	unsigned int FxpakSDCapacityMiB;
 };
 
 //TURBO masks

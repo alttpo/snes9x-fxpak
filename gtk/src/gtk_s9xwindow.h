@@ -56,6 +56,7 @@ class Snes9xWindow : public GtkBuilderWindow
     void movie_seek_dialog();
     void open_multicart_dialog();
     void show_rom_info();
+    void open_fxpak_sd_folder();
 
     /* GTK-base-related functions */
     void show();

@@ -78,7 +78,9 @@ int main(int argc, char *argv[])
     if (!Memory.Init() || !S9xInitAPU())
         exit(3);
 
-    // emulated FXPAK speaking Remex on 127.0.0.1 (SNES9X_FXPAK_PORT)
+    // emulated FXPAK speaking Remex on 127.0.0.1 (SNES9X_FXPAK_PORT), with
+    // its SD card in the config folder
+    S9xFxpakSetSDCard((get_config_dir() + "/fxpak-sd").c_str(), gui_config->fxpak_sd_capacity_mib);
     S9xFxpakInit();
 
     top_level = new Snes9xWindow(gui_config);

@@ -1,6 +1,11 @@
 # Planned: a virtual SD card in snes9x's own storage
 
-Status: planned (requested 2026-12-13), not started.
+Status: implemented (2026-12-13); README.md "SD card" describes the result. Decisions taken on the
+open points: `SNES9X_FXPAK_SD_ROOT` stays as an override, and `SNES9X_FXPAK_SD_MIB` overrides the
+capacity, both for tests; folders take no clusters (as remexsim); the used space is counted again on
+each `$61`, each open for writing and before a write is refused, rather than kept only
+incrementally, so files the user copies in count; win32 picks `%APPDATA%\Snes9x` when it cannot
+create a folder in snes9x's own.
 
 Today the emulated FXPAK serves the filesystem opcodes (`$60`–`$6F`, and `$07` boot) from whatever
 folder `SNES9X_FXPAK_SD_ROOT` names, and reports the host volume's free space. Rework this so the

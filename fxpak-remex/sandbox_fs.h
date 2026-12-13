@@ -9,6 +9,13 @@
   file nor a folder, are treated as missing. The root itself is resolved once,
   by init(), and may be a link.
 
+  Capacity: set_capacity() makes the folder a card of that size. Its used
+  space is every regular file in the folder (links not followed), each
+  rounded up to whole 32 KiB clusters; folders take none. Writes that would
+  pass the capacity stop with RES_DISK_FULL. The used space is counted again
+  on each free_space(), on each open for writing, and before a write is
+  refused, so files the user copies in or removes count from then on.
+
   Kept apart from the port of remex.c so that it can be reviewed on its own.
   Not thread-safe: the device thread is its only user.
 \*****************************************************************************/
@@ -105,6 +112,8 @@ class Fs
 
     /* Resolve the root folder once. On failure, err says why. */
     bool init(const std::string &root, std::string &err);
+    /* The card's size in bytes; 0 (the default) means the host volume's. */
+    void set_capacity(uint64_t bytes) { capacity = bytes / CLUSTER_BYTES; }
     bool enabled() const { return on; }
     const std::filesystem::path &root_path() const { return root; }
 
@@ -113,6 +122,9 @@ class Fs
     int remove(const Path &p);
     int rename(const Path &from, const Path &to, bool replace);
     int set_info(const Path &p, bool set_time, uint16_t fdate, uint16_t ftime, bool set_attr, uint8_t attr, uint8_t mask);
+    /* With a capacity: total is the capacity, free what the card's files
+       leave of it (0 if they use more), and never more than the host
+       volume has free. Without: the host volume's. */
     void free_space(uint32_t &cluster_bytes, uint32_t &total, uint32_t &free_clusters);
 
     /* $07 boot: the host path of the file at p, and its entry, as a reader
@@ -136,7 +148,8 @@ class Fs
 
     uint32_t file_size(uint8_t id) const { return handles[id].size; }
     int read(uint8_t id, uint32_t offset, uint8_t *buf, uint32_t n, uint32_t &got);
-    /* RES_DISK_FULL with put < n when the host volume fills up */
+    /* RES_DISK_FULL with put < n when the card's capacity or the host
+       volume fills up */
     int write(uint8_t id, uint32_t offset, const uint8_t *buf, uint32_t n, uint32_t &put);
     int flush(uint8_t id);
     int truncate(uint8_t id, uint32_t size);
@@ -160,12 +173,16 @@ class Fs
 
     bool on = false;
     std::filesystem::path root;
+    uint64_t capacity = 0; /* clusters; 0: no limit */
+    uint64_t used = 0;     /* clusters, as last counted and kept up to date by write/truncate */
     Handle handles[MAX_HANDLES];
 
     int resolve(const Path &p, size_t count, std::filesystem::path &out, bool &is_dir);
     int find_child(const std::filesystem::path &dir, const std::string &name, std::filesystem::path &out, bool &is_dir);
     int lock_state(const std::string &key, int &readers, int &writers) const;
     bool locked(const std::string &key) const;
+    void count_used();
+    uint64_t room() const { return used < capacity ? capacity - used : 0; }
     bool entry_for(const std::filesystem::path &p, const std::string &name, Entry &e);
 };
 
