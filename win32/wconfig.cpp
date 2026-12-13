@@ -833,7 +833,8 @@ void WinRegisterConfigItems()
 	AddBool("MovieDefaultReadOnly", GUI.MovieReadOnly, true);
 	AddUInt("CurrentSaveSlot", GUI.CurrentSaveSlot, 0);
 	AddUIntC("MaxRecentGames", GUI.MaxRecentGames, 14, "max recent games to show in the recent games menu (must be <= 32)");
-	AddUIntC("RemexSDCardCapacityMiB", GUI.RemexSDCapacityMiB, 32768, "size of the Remex SD card (the remex-sd folder), in MiB; Remex is on when SNES9X_REMEX_PORT is set");
+	AddUIntC("RemexPort", GUI.RemexPort, 24940, "TCP port on 127.0.0.1 where hosts such as SNI reach Snes9x as an emulated FXPAK (Remex); 0 turns Remex off");
+	AddUIntC("RemexSDCardCapacityMiB", GUI.RemexSDCapacityMiB, 32768, "size of the Remex SD card (the remex-sd folder), in MiB");
 #undef CATEGORY
 #define CATEGORY "Settings\\Win\\Files"
 	AddStringC("Dir:Roms", GUI.RomDir, _MAX_PATH, ".\\Roms", "directory where the Open ROM dialog will start");

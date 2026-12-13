@@ -6,15 +6,24 @@ developed and tested without hardware. It builds into both the GTK and the Windo
 
 ## Use
 
-    SNES9X_REMEX_PORT=24940 snes9x-gtk game.sfc
+Remex is on by default: snes9x listens on `127.0.0.1` port 24940, the port SNI looks for, from the
+moment it starts, with or without a ROM loaded. A setting changes the port, and 0 turns Remex off:
 
-On Windows, set the variable before starting `snes9x.exe`:
+| Frontend | Setting |
+|---|---|
+| GTK | `Port` in section `[Remex]` of `snes9x.conf` |
+| win32 | `RemexPort` in section `[Settings\Win]` of `snes9x.conf` |
 
-    set SNES9X_REMEX_PORT=24940
-    snes9x.exe game.sfc
+The environment variable `SNES9X_REMEX_PORT` overrides the setting, for example to run two
+instances or to turn Remex off for one run:
 
-The device listens on `127.0.0.1` only, at the given port (24940 is the port SNI looks for by
-default). The byte stream on a connection is exactly what flows over the FXPAK's CDC serial port:
+    SNES9X_REMEX_PORT=24941 snes9x-gtk game.sfc
+    SNES9X_REMEX_PORT=0 snes9x-gtk game.sfc
+
+On Windows, `set SNES9X_REMEX_PORT=24941` before starting `snes9x.exe`. If the port is in use,
+snes9x runs without Remex and says so on stderr.
+
+The device listens on `127.0.0.1` only. The byte stream on a connection is exactly what flows over the FXPAK's CDC serial port:
 
 | Serial port | TCP |
 |---|---|
@@ -39,7 +48,7 @@ in snes9x's own per-user storage, created the first time the device starts.
 | win32 | `remex-sd` in snes9x's folder, or `%APPDATA%\Snes9x\remex-sd` when snes9x's folder cannot be written |
 
 Put the ROMs, MSU-1 files and anything else a host should see there. **File > Open Remex SD Card
-Folder** opens it in the file manager; the item is there while the device runs.
+Folder** opens it in the file manager (creating it if Remex is off and it does not exist yet).
 
 The card holds at most 32 GiB of files by default. A setting changes that, in MiB:
 

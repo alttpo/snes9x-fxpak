@@ -2388,7 +2388,12 @@ LRESULT CALLBACK WinProc(
 			break;
 		case ID_FILE_REMEX_SD_FOLDER:
 			if (*S9xRemexSDFolder())
-				ShellExecuteW(hWnd, L"open", Utf8ToWide(S9xRemexSDFolder()), NULL, NULL, SW_SHOWNORMAL);
+			{
+				// the card is made when Remex starts; with Remex off, make it here
+				Utf8ToWide folder(S9xRemexSDFolder());
+				SHCreateDirectoryExW(NULL, folder, NULL);
+				ShellExecuteW(hWnd, L"open", folder, NULL, NULL, SW_SHOWNORMAL);
+			}
 			break;
 		default:
 			if ((wParam & 0xffff) >= 0xFF00)
@@ -3443,7 +3448,7 @@ int WINAPI WinMain(
 	S9xUnmapAllControls();
 	S9xSetupDefaultKeymap();
 
-	// the Remex SD card, while it runs: File > Open Remex SD Card Folder
+	// the Remex SD card: File > Open Remex SD Card Folder
 	if (*S9xRemexSDFolder())
 		InsertMenu(GUI.hMenu, IDM_ROM_INFO, MF_BYCOMMAND | MF_STRING, ID_FILE_REMEX_SD_FOLDER, TEXT("Open Remex SD Card Folder"));
 

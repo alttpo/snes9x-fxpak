@@ -146,6 +146,7 @@ int Snes9xConfig::load_defaults()
     netplay_last_rom.clear();
     netplay_last_host.clear();
     netplay_last_port = 6096;
+    remex_port = S9X_REMEX_DEFAULT_PORT;
     remex_sd_capacity_mib = S9X_REMEX_SD_DEFAULT_MIB;
     modal_dialogs = true;
     current_save_slot = 0;
@@ -318,6 +319,7 @@ int Snes9xConfig::save_config_file()
     outstring("LastUsedHost", netplay_last_host);
 
     section = "Remex";
+    outint("Port", remex_port, "TCP port on 127.0.0.1 where hosts such as SNI reach snes9x as an emulated FXPAK. 0 turns Remex off. Default: 24940");
     outint("SDCardCapacityMiB", remex_sd_capacity_mib, "Size of the Remex SD card (the remex-sd folder here), in MiB. Default: 32768");
 
     section = "Behavior";
@@ -547,6 +549,9 @@ int Snes9xConfig::load_config_file()
     instr("LastUsedHost", netplay_last_host);
 
     section = "Remex";
+    inint("Port", remex_port);
+    if (remex_port < 0 || remex_port > 65535)
+        remex_port = S9X_REMEX_DEFAULT_PORT;
     inint("SDCardCapacityMiB", remex_sd_capacity_mib);
     if (remex_sd_capacity_mib <= 0)
         remex_sd_capacity_mib = S9X_REMEX_SD_DEFAULT_MIB;

@@ -31,6 +31,7 @@
 
 #include "fmt/format.h"
 #include <utility>
+#include <filesystem>
 
 #include "snes9x.h"
 #include "controls.h"
@@ -251,7 +252,7 @@ void Snes9xWindow::connect_signals()
         show_rom_info();
     });
 
-    // the Remex SD card, while it runs (SNES9X_REMEX_PORT)
+    // the Remex SD card folder
     get_object<Gtk::MenuItem>("remex_sd_item")->set_visible(*S9xRemexSDFolder() != '\0');
     get_object<Gtk::MenuItem>("remex_sd_item")->signal_activate().connect([&] {
         open_remex_sd_folder();
@@ -851,6 +852,9 @@ void Snes9xWindow::open_remex_sd_folder()
     std::string folder = S9xRemexSDFolder();
     if (folder.empty())
         return;
+    // the card is made when Remex starts; with Remex off, make it here
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
     try
     {
 #ifdef __APPLE__

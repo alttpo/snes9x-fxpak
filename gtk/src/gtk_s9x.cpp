@@ -78,7 +78,7 @@ int main(int argc, char *argv[])
     if (!Memory.Init() || !S9xInitAPU())
         exit(3);
 
-    // Remex device (an emulated FXPAK) on 127.0.0.1 (SNES9X_REMEX_PORT), with
+    // Remex device (an emulated FXPAK) on 127.0.0.1, port 24940 by default, with
     // its SD card in the config folder. The host's reset and boot requests
     // run from idle_func, once the window exists: as the Reset and Open ROM
     // Image menu commands.
@@ -88,6 +88,7 @@ int main(int argc, char *argv[])
         nullptr,
     };
     S9xRemexSetFrontend(&remex_frontend);
+    S9xRemexSetPort((uint16)gui_config->remex_port);
     S9xRemexSetSDCard((get_config_dir() + "/remex-sd").c_str(), gui_config->remex_sd_capacity_mib);
     S9xRemexInit();
 

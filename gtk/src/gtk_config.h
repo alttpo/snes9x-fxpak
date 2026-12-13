@@ -123,6 +123,7 @@ class Snes9xConfig
     bool netplay_server_up;
 
     /* Remex device (SNES9X_REMEX_PORT) */
+    int remex_port;
     int remex_sd_capacity_mib;
 
     /* Operational */

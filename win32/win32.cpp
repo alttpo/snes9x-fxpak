@@ -852,8 +852,9 @@ void InitSnes9x( void)
 	S9xCustomDisplayString = S9xWinDisplayString;
     Memory.Init();
 
-    // Remex device (an emulated FXPAK) on 127.0.0.1 (SNES9X_REMEX_PORT), with
+    // Remex device (an emulated FXPAK) on 127.0.0.1, port 24940 by default, with
     // its SD card in snes9x's folder or in %APPDATA%\Snes9x
+    S9xRemexSetPort(GUI.RemexPort <= 65535 ? (uint16)GUI.RemexPort : S9X_REMEX_DEFAULT_PORT);
     S9xRemexSetSDCard(RemexSDCardFolder().c_str(), GUI.RemexSDCapacityMiB);
     S9xRemexInit();
 

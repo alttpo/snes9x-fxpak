@@ -8,8 +8,9 @@
   memory modelled, so a host sees roughly the data rates and latencies of the
   real device. See remex/README.md.
 
-  Enabled by setting SNES9X_REMEX_PORT to a TCP port number before starting
-  snes9x. The filesystem opcodes are served from a virtual SD card: a folder
+  On by default: the frontend sets the port (S9xRemexSetPort; snes9x's
+  setting, 24940 unless changed), and SNES9X_REMEX_PORT overrides it (0:
+  off). The filesystem opcodes are served from a virtual SD card: a folder
   in the frontend's per-user storage (S9xRemexSetSDCard; sandbox_fs.h).
   SNES9X_REMEX_SD_ROOT names another folder instead, and SNES9X_REMEX_SD_MIB
   another capacity (for tests).
@@ -22,6 +23,8 @@
 
 /* the SD card's capacity when the frontend sets none: 32 GiB */
 #define S9X_REMEX_SD_DEFAULT_MIB 32768
+/* the TCP port hosts such as SNI look for */
+#define S9X_REMEX_DEFAULT_PORT 24940
 
 #ifdef REMEX_SUPPORT
 
@@ -32,10 +35,14 @@ extern bool S9xRemexEnabled;
    S9xRemexInit. Without a folder, the filesystem is off unless
    SNES9X_REMEX_SD_ROOT is set. */
 void S9xRemexSetSDCard(const char *folder, uint32 capacity_mib);
-/* Start the device if SNES9X_REMEX_PORT is set. Call once, after Memory.Init(). */
+/* The TCP port to listen on (127.0.0.1); 0, the default, is off.
+   SNES9X_REMEX_PORT overrides it. Call before S9xRemexInit. */
+void S9xRemexSetPort(uint16 port);
+/* Start the device unless its port is 0. Call once, after Memory.Init(). */
 void S9xRemexInit(void);
-/* The folder the running device serves as its SD card (UTF-8), for the
-   frontend to show the user; empty when the device or its filesystem is off. */
+/* The SD card folder (UTF-8), for the frontend to show the user: the one
+   the running device serves, else the frontend's own (S9xRemexSetSDCard),
+   which may not exist yet; empty if neither. */
 const char *S9xRemexSDFolder(void);
 void S9xRemexDeinit(void);
 

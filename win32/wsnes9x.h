@@ -279,6 +279,7 @@ struct sGUI {
 
 	// the Remex SD card size, in MiB (remex/)
 	unsigned int RemexSDCapacityMiB;
+	unsigned int RemexPort;
 };
 
 //TURBO masks

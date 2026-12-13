@@ -246,6 +246,8 @@ std::atomic<const S9xRemexFrontend *> frontend{nullptr};
    folder in use once the device runs (UTF-8) */
 std::string sd_card_folder;
 uint32_t sd_card_mib = 0;
+/* the frontend's port (S9xRemexSetPort); 0: off */
+uint16_t remex_port = 0;
 std::string sd_folder_in_use;
 std::mutex fe_mutex;
 enum FeState { FE_IDLE, FE_QUEUED, FE_TAKEN, FE_DONE };
@@ -2930,15 +2932,23 @@ std::thread device_thread;
 
 void S9xRemexInit(void)
 {
+    if (device)
+        return;
+    // the frontend's port, or SNES9X_REMEX_PORT (0: off)
+    long port = remex_port;
     const char *portstr = getenv("SNES9X_REMEX_PORT");
-    if (!portstr || !*portstr || device)
-        return;
-    long port = strtol(portstr, nullptr, 10);
-    if (port <= 0 || port > 65535)
+    if (portstr && *portstr)
     {
-        fprintf(stderr, "[remex] SNES9X_REMEX_PORT=%s is not a port number\n", portstr);
-        return;
+        char *end;
+        port = strtol(portstr, &end, 10);
+        if (*end || port < 0 || port > 65535)
+        {
+            fprintf(stderr, "[remex] SNES9X_REMEX_PORT=%s is not a port number; Remex is off\n", portstr);
+            return;
+        }
     }
+    if (port == 0)
+        return;
     read_params();
 #ifndef _WIN32
     // a host closing its connection must not kill the emulator
@@ -2984,9 +2994,16 @@ void S9xRemexSetSDCard(const char *folder, uint32 capacity_mib)
     sd_card_mib = capacity_mib;
 }
 
+void S9xRemexSetPort(uint16 port)
+{
+    remex_port = port;
+}
+
 const char *S9xRemexSDFolder(void)
 {
-    return sd_folder_in_use.c_str();
+    if (!sd_folder_in_use.empty())
+        return sd_folder_in_use.c_str();
+    return sd_card_folder.c_str();
 }
 
 void S9xRemexDeinit(void)
