@@ -1,4 +1,4 @@
-# Emulated FXPAK for the Remex protocol
+# Remex: snes9x as an emulated FXPAK
 
 An emulated FXPAK serial port speaking Remex, the Retro Memory Extensions protocol (the sd2snes
 firmware's `src/REMEX.md`), over a TCP connection on 127.0.0.1, so clients such as SNI can be
@@ -6,11 +6,11 @@ developed and tested without hardware. It builds into both the GTK and the Windo
 
 ## Use
 
-    SNES9X_FXPAK_PORT=24940 snes9x-gtk game.sfc
+    SNES9X_REMEX_PORT=24940 snes9x-gtk game.sfc
 
 On Windows, set the variable before starting `snes9x.exe`:
 
-    set SNES9X_FXPAK_PORT=24940
+    set SNES9X_REMEX_PORT=24940
     snes9x.exe game.sfc
 
 The device listens on `127.0.0.1` only, at the given port (24940 is the port SNI looks for by
@@ -35,18 +35,18 @@ in snes9x's own per-user storage, created the first time the device starts.
 
 | Frontend | Card folder |
 |---|---|
-| GTK (Linux, macOS) | `fxpak-sd` in the config folder: `$XDG_CONFIG_HOME/snes9x/fxpak-sd`, or `~/.config/snes9x/fxpak-sd` |
-| win32 | `fxpak-sd` in snes9x's folder, or `%APPDATA%\Snes9x\fxpak-sd` when snes9x's folder cannot be written |
+| GTK (Linux, macOS) | `remex-sd` in the config folder: `$XDG_CONFIG_HOME/snes9x/remex-sd`, or `~/.config/snes9x/remex-sd` |
+| win32 | `remex-sd` in snes9x's folder, or `%APPDATA%\Snes9x\remex-sd` when snes9x's folder cannot be written |
 
-Put the ROMs, MSU-1 files and anything else a host should see there. **File > Open FXPAK SD Card
+Put the ROMs, MSU-1 files and anything else a host should see there. **File > Open Remex SD Card
 Folder** opens it in the file manager; the item is there while the device runs.
 
 The card holds at most 32 GiB of files by default. A setting changes that, in MiB:
 
 | Frontend | Setting |
 |---|---|
-| GTK | `SDCardCapacityMiB` in section `[FXPAK]` of `snes9x.conf` |
-| win32 | `FXPAKSDCardCapacityMiB` in section `[Settings\Win]` of `snes9x.conf` |
+| GTK | `SDCardCapacityMiB` in section `[Remex]` of `snes9x.conf` |
+| win32 | `RemexSDCardCapacityMiB` in section `[Settings\Win]` of `snes9x.conf` |
 
 The capacity works as on a card of that size, in 32 KiB clusters:
 
@@ -62,10 +62,10 @@ The capacity works as on a card of that size, in 32 KiB clusters:
 
 Two environment variables override this, for tests:
 
-    SNES9X_FXPAK_PORT=24940 SNES9X_FXPAK_SD_ROOT=/tmp/card SNES9X_FXPAK_SD_MIB=16 snes9x-gtk
+    SNES9X_REMEX_PORT=24940 SNES9X_REMEX_SD_ROOT=/tmp/card SNES9X_REMEX_SD_MIB=16 snes9x-gtk
 
-`SNES9X_FXPAK_SD_ROOT` serves another folder instead; it must exist, and is resolved once at startup
-(it may be a link). `SNES9X_FXPAK_SD_MIB` sets the capacity. If the folder cannot be used, the
+`SNES9X_REMEX_SD_ROOT` serves another folder instead; it must exist, and is resolved once at startup
+(it may be a link). `SNES9X_REMEX_SD_MIB` sets the capacity. If the folder cannot be used, the
 filesystem is off: hello's `features` bit 0 is clear and `$60`–`$6F` answer `NOT_AVAILABLE`. The
 device never falls back to another folder, such as the ROM's or the current one.
 
@@ -95,15 +95,18 @@ REMEX.md section 15 (as section 14.2 describes it for an emulator):
   path inside the SD folder (or just its file name when it lies outside), or nothing with no ROM.
 - `$05` reset: a soft reset, as the Reset menu command. `NOT_AVAILABLE` with no ROM loaded.
 - `$06` return to the menu: not offered (hello `features` bit 3 clear); an emulator has no menu.
-- `$07` boot: opens a ROM file from the SD folder as the Open command does (the current game's
-  SRAM is saved first). Only while the filesystem is on.
+- `$07` boot: opens a ROM file from the SD folder through the same code as File > Open ROM Image
+  (GTK) or File > Load Game (win32): the current game's SRAM is saved first, the new one's `.srm`
+  is loaded, and the file goes into the recent files. It works with no ROM loaded too. If the load
+  fails, there is no error dialog; the host gets `IO_ERROR`. Only while the filesystem is on.
 
 The device thread cannot load ROMs or reset the SNES itself: it queues the request, and the
-frontend runs it on its own thread from `S9xFxpakPoll()`, which it calls from its idle loop (GTK) or
-message loop (win32). A frontend registers how to do it with `S9xFxpakSetFrontend()`. The device
+frontend runs it on its own thread from `S9xRemexPoll()`, which it calls from its idle loop (GTK) or
+message loop (win32). A frontend registers how to do it with `S9xRemexSetFrontend()`. The device
 answers after the frontend has acted, so requests that follow see the new state; if the frontend
 does not pick the request up within 5 s (for example while a modal dialog is open), the answer is
-`BUSY` and nothing happens.
+`BUSY` and nothing happens. The frontend registers itself before `S9xRemexInit()`, so the first
+hello already offers `$05` and `$07`.
 
 FAT behaviour, so that hosts see what the FXPAK does:
 
@@ -131,15 +134,26 @@ Differences from the FXPAK:
   `FR_DENIED` or `FR_LOCKED`.
 - MSU-1 is not emulated, so nothing answers `BUSY`.
 
-SD card timing is not modelled unless set: `SNES9X_FXPAK_SD_NS` is the time each filesystem request
-(`$61`–`$6F`) takes on the card, and `SNES9X_FXPAK_SD_BYTE_NS` the time per byte read, written or
+SD card timing is not modelled unless set: `SNES9X_REMEX_SD_NS` is the time each filesystem request
+(`$61`–`$6F`) takes on the card, and `SNES9X_REMEX_SD_BYTE_NS` the time per byte read, written or
 checksummed. The MCU is blocked meanwhile, as on hardware; the USB interrupt runs.
 
 `remextest.py tcp:127.0.0.1:24940 --fs --fs-root DIR` runs the filesystem checks, including links
 that try to reach outside the folder DIR (the card folder). With a small card
-(`SNES9X_FXPAK_SD_MIB=16`), `--fs-full` also fills it and checks `DISK_FULL`, and that files put
-into DIR count against the capacity. `sandbox_fs_test.cpp` tests the containment rules on
-their own (build instructions at its top).
+(`SNES9X_REMEX_SD_MIB=16`), `--fs-full` also fills it and checks `DISK_FULL`, and that files put
+into DIR count against the capacity. `sandbox_fs_test.cpp` tests the containment rules and the
+capacity on their own (build instructions at its top).
+
+`boot_test.py` tests the whole path from an empty card to a running game against snes9x-gtk: it
+starts snes9x with no ROM and a new config folder, uploads a generated test ROM and its `.srm` to
+the card, boots it with `$07`, and checks that the game runs, its `.srm` was loaded, it is in the
+recent files, and that booting again saves the running game's SRAM first:
+
+    python3 remex/boot_test.py [--snes9x gtk/build/snes9x-gtk]
+
+It opens a window, so it needs a display. On a new config, snes9x-gtk on macOS stops at a modal
+"Couldn't load display driver" dialog (OpenGL is the default); the test sets
+`HardwareAcceleration = none` to avoid it.
 
 ## What is modelled
 
@@ -162,21 +176,21 @@ Timing defaults model the FXPAK Pro rev B (LPC1756), as measured on hardware (sd
 
 | What | Default | Override |
 |---|---|---|
-| FPGA memory read, per byte (`FPGA_WAIT_RDY` per byte, plus the send path) | 1.8 µs | `SNES9X_FXPAK_READ_NS` |
-| FPGA memory write, per byte (not measured; same loop as reads) | 1.8 µs | `SNES9X_FXPAK_WRITE_NS` |
-| Starting a block access (`sram_readblock` + `set_mcu_addr`) | 7.3 µs | `SNES9X_FXPAK_SETUP_NS` |
-| USB full-speed bulk, 64-byte packets shared by both directions | 17 per ms (1.09 MB/s) | `SNES9X_FXPAK_USB_PACKETS_PER_MS` |
-| MCU time per packet in the USB interrupt (`USB_WriteEP` about 7 cycles/byte) | 5 µs | `SNES9X_FXPAK_USB_IRQ_NS` |
-| A host write on an idle bus waits for the next USB frame | off | `SNES9X_FXPAK_USB_OUT_ALIGN_NS` (e.g. 1000000) |
-| One pass of the game loop, besides USB and watchers | 50 µs | `SNES9X_FXPAK_PASS_NS` |
-| `sram_reliable()`, every 100 ms in the game loop and before each auto-save check | 3 ms | `SNES9X_FXPAK_RELIABLE_NS` |
-| CMD space (FPGA block RAM): setting the address | 600 ns | `SNES9X_FXPAK_CMD_SETUP_NS` |
-| CMD space, per byte | 500 ns | `SNES9X_FXPAK_CMD_NS` |
-| NMI hook hold-off after a SNES reset (`enable_hook_holdoff`) | 10 s | `SNES9X_FXPAK_HOOK_HOLDOFF_MS` (0 = off) |
+| FPGA memory read, per byte (`FPGA_WAIT_RDY` per byte, plus the send path) | 1.8 µs | `SNES9X_REMEX_READ_NS` |
+| FPGA memory write, per byte (not measured; same loop as reads) | 1.8 µs | `SNES9X_REMEX_WRITE_NS` |
+| Starting a block access (`sram_readblock` + `set_mcu_addr`) | 7.3 µs | `SNES9X_REMEX_SETUP_NS` |
+| USB full-speed bulk, 64-byte packets shared by both directions | 17 per ms (1.09 MB/s) | `SNES9X_REMEX_USB_PACKETS_PER_MS` |
+| MCU time per packet in the USB interrupt (`USB_WriteEP` about 7 cycles/byte) | 5 µs | `SNES9X_REMEX_USB_IRQ_NS` |
+| A host write on an idle bus waits for the next USB frame | off | `SNES9X_REMEX_USB_OUT_ALIGN_NS` (e.g. 1000000) |
+| One pass of the game loop, besides USB and watchers | 50 µs | `SNES9X_REMEX_PASS_NS` |
+| `sram_reliable()`, every 100 ms in the game loop and before each auto-save check | 3 ms | `SNES9X_REMEX_RELIABLE_NS` |
+| CMD space (FPGA block RAM): setting the address | 600 ns | `SNES9X_REMEX_CMD_SETUP_NS` |
+| CMD space, per byte | 500 ns | `SNES9X_REMEX_CMD_NS` |
+| NMI hook hold-off after a SNES reset (`enable_hook_holdoff`) | 10 s | `SNES9X_REMEX_HOOK_HOLDOFF_MS` (0 = off) |
 
 The game loop's other work is modelled too: the pass and `sram_reliable()` above, and every 260 ms
 a CRC of up to 64 KiB of SRAM (at the read rate) for auto-save, plus an SD-card write stall (30 ms + 0.5 µs/byte) when the firmware
-would save. `SNES9X_FXPAK_AUTOSAVE=0` stands for `enable_autosave = false` in the config file.
+would save. `SNES9X_REMEX_AUTOSAVE=0` stands for `enable_autosave = false` in the config file.
 With no game loaded the device runs the menu loop (one pass per 20 ms).
 
 `$03` (sync SRAM) writes the game's real `.srm` file.
@@ -245,5 +259,5 @@ and exit.
 - The in-game hook at `$2A10` (button combos, WRAM cheats, savestates), and the FPGA's choice of
   NMI or IRQ for its hooks. The exec hook always uses NMI.
 
-Logging goes to stderr. `SNES9X_FXPAK_QUIET=1` silences it, and `SNES9X_FXPAK_STATS=N` prints
+Logging goes to stderr. `SNES9X_REMEX_QUIET=1` silences it, and `SNES9X_REMEX_STATS=N` prints
 throughput every N seconds.

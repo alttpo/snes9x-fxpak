@@ -1,6 +1,6 @@
 /*****************************************************************************\
-  Emulated FXPAK speaking the Remex (Retro Memory Extensions) protocol. See
-  fxpak_remex.h and README.md.
+  Remex: snes9x as a Remex (Retro Memory Extensions) device, an emulated
+  FXPAK. See remex.h and README.md.
 
   Structure
 
@@ -39,9 +39,9 @@
 #endif
 #endif
 
-#include "fxpak_remex.h"
+#include "remex.h"
 
-#ifdef FXPAK_REMEX
+#ifdef REMEX_SUPPORT
 
 #include <atomic>
 #include <chrono>
@@ -80,7 +80,7 @@
 
 extern uint8 OpenBus;
 
-bool S9xFxpakEnabled = false;
+bool S9xRemexEnabled = false;
 
 namespace {
 
@@ -225,7 +225,7 @@ void logf(const char *fmt, ...)
         return;
     va_list ap;
     va_start(ap, fmt);
-    fprintf(stderr, "[fxpak] ");
+    fprintf(stderr, "[remex] ");
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
     va_end(ap);
@@ -239,10 +239,10 @@ std::mutex bus;
 std::atomic<int> bus_wanted{0};
 
 /* Console control requests ($05, $07) handed from the device thread to the
-   frontend's thread, which runs them in S9xFxpakPoll. */
-std::atomic<const S9xFxpakFrontend *> frontend{nullptr};
+   frontend's thread, which runs them in S9xRemexPoll. */
+std::atomic<const S9xRemexFrontend *> frontend{nullptr};
 
-/* the frontend's card folder and capacity (S9xFxpakSetSDCard), and the
+/* the frontend's card folder and capacity (S9xRemexSetSDCard), and the
    folder in use once the device runs (UTF-8) */
 std::string sd_card_folder;
 uint32_t sd_card_mib = 0;
@@ -2335,7 +2335,7 @@ void Device::op_info(uint8_t op, uint8_t seq, uint16_t len)
    pick the request up in time). */
 int Device::frontend_call(FeKind kind, const std::string &path)
 {
-    const S9xFxpakFrontend *f = frontend.load();
+    const S9xRemexFrontend *f = frontend.load();
     {
         std::lock_guard<std::mutex> l(fe_mutex);
         fe.state = FE_QUEUED;
@@ -2821,30 +2821,30 @@ void read_params()
         if (s && *s)
             v = (ns_t)strtoll(s, nullptr, 10);
     };
-    env_ns("SNES9X_FXPAK_READ_NS", P.read_byte_ns);
-    env_ns("SNES9X_FXPAK_WRITE_NS", P.write_byte_ns);
-    env_ns("SNES9X_FXPAK_SETUP_NS", P.access_setup_ns);
-    env_ns("SNES9X_FXPAK_PASS_NS", P.main_pass_ns);
-    env_ns("SNES9X_FXPAK_RELIABLE_NS", P.reliable_ns);
-    env_ns("SNES9X_FXPAK_USB_IRQ_NS", P.usb_irq_ns);
-    env_ns("SNES9X_FXPAK_USB_OUT_ALIGN_NS", P.usb_out_align_ns);
-    env_ns("SNES9X_FXPAK_CMD_SETUP_NS", P.cmd_setup_ns);
-    env_ns("SNES9X_FXPAK_CMD_NS", P.cmd_byte_ns);
-    env_ns("SNES9X_FXPAK_SD_NS", P.sd_op_ns);
-    env_ns("SNES9X_FXPAK_SD_BYTE_NS", P.sd_byte_ns);
-    const char *h = getenv("SNES9X_FXPAK_HOOK_HOLDOFF_MS");
+    env_ns("SNES9X_REMEX_READ_NS", P.read_byte_ns);
+    env_ns("SNES9X_REMEX_WRITE_NS", P.write_byte_ns);
+    env_ns("SNES9X_REMEX_SETUP_NS", P.access_setup_ns);
+    env_ns("SNES9X_REMEX_PASS_NS", P.main_pass_ns);
+    env_ns("SNES9X_REMEX_RELIABLE_NS", P.reliable_ns);
+    env_ns("SNES9X_REMEX_USB_IRQ_NS", P.usb_irq_ns);
+    env_ns("SNES9X_REMEX_USB_OUT_ALIGN_NS", P.usb_out_align_ns);
+    env_ns("SNES9X_REMEX_CMD_SETUP_NS", P.cmd_setup_ns);
+    env_ns("SNES9X_REMEX_CMD_NS", P.cmd_byte_ns);
+    env_ns("SNES9X_REMEX_SD_NS", P.sd_op_ns);
+    env_ns("SNES9X_REMEX_SD_BYTE_NS", P.sd_byte_ns);
+    const char *h = getenv("SNES9X_REMEX_HOOK_HOLDOFF_MS");
     if (h && *h)
         P.hook_holdoff_ns = (ns_t)strtoll(h, nullptr, 10) * MS;
-    const char *s = getenv("SNES9X_FXPAK_USB_PACKETS_PER_MS");
+    const char *s = getenv("SNES9X_REMEX_USB_PACKETS_PER_MS");
     if (s && *s && atoi(s) > 0)
         P.usb_packet_ns = MS / atoi(s);
-    s = getenv("SNES9X_FXPAK_AUTOSAVE");
+    s = getenv("SNES9X_REMEX_AUTOSAVE");
     if (s && *s)
         P.autosave = atoi(s) != 0;
-    s = getenv("SNES9X_FXPAK_QUIET");
+    s = getenv("SNES9X_REMEX_QUIET");
     if (s && *s && atoi(s))
         P.log = false;
-    s = getenv("SNES9X_FXPAK_STATS");
+    s = getenv("SNES9X_REMEX_STATS");
     if (s && *s && atoi(s) > 0)
         P.stats_interval_ns = (ns_t)atoi(s) * 1000 * MS;
 }
@@ -2928,15 +2928,15 @@ std::thread device_thread;
  * interface
  *****************************************************************************/
 
-void S9xFxpakInit(void)
+void S9xRemexInit(void)
 {
-    const char *portstr = getenv("SNES9X_FXPAK_PORT");
+    const char *portstr = getenv("SNES9X_REMEX_PORT");
     if (!portstr || !*portstr || device)
         return;
     long port = strtol(portstr, nullptr, 10);
     if (port <= 0 || port > 65535)
     {
-        fprintf(stderr, "[fxpak] SNES9X_FXPAK_PORT=%s is not a port number\n", portstr);
+        fprintf(stderr, "[remex] SNES9X_REMEX_PORT=%s is not a port number\n", portstr);
         return;
     }
     read_params();
@@ -2954,42 +2954,42 @@ void S9xFxpakInit(void)
         device.reset();
         return;
     }
-    // the SD card: the frontend's folder, or SNES9X_FXPAK_SD_ROOT (which
-    // must exist), of the frontend's capacity or SNES9X_FXPAK_SD_MIB
-    uint64_t mib = sd_card_mib ? sd_card_mib : S9X_FXPAK_SD_DEFAULT_MIB;
-    const char *m = getenv("SNES9X_FXPAK_SD_MIB");
+    // the SD card: the frontend's folder, or SNES9X_REMEX_SD_ROOT (which
+    // must exist), of the frontend's capacity or SNES9X_REMEX_SD_MIB
+    uint64_t mib = sd_card_mib ? sd_card_mib : S9X_REMEX_SD_DEFAULT_MIB;
+    const char *m = getenv("SNES9X_REMEX_SD_MIB");
     if (m && *m && strtoull(m, nullptr, 10) > 0)
         mib = strtoull(m, nullptr, 10);
     mib = std::min<uint64_t>(mib, (uint64_t)0xFFFFFFFF * sandbox_fs::CLUSTER_BYTES >> 20);
-    const char *root = getenv("SNES9X_FXPAK_SD_ROOT");
+    const char *root = getenv("SNES9X_REMEX_SD_ROOT");
     if (root && *root)
-        device->set_sd_root(root, "SNES9X_FXPAK_SD_ROOT=", false, mib << 20);
+        device->set_sd_root(root, "SNES9X_REMEX_SD_ROOT=", false, mib << 20);
     else if (!sd_card_folder.empty())
         device->set_sd_root(sd_card_folder.c_str(), "card folder ", true, mib << 20);
     else
-        logf("filesystem: off (no card folder; set SNES9X_FXPAK_SD_ROOT to a folder to serve it as the SD card)");
+        logf("filesystem: off (no card folder; set SNES9X_REMEX_SD_ROOT to a folder to serve it as the SD card)");
     logf("timing: %lld ns/byte read, %lld ns/byte write, %lld ns/access, USB %.2f MB/s",
          (long long)P.read_byte_ns, (long long)P.write_byte_ns, (long long)P.access_setup_ns,
          USB_PKT * 1e3 / P.usb_packet_ns);
     hook_enable_at = emu_ns + P.hook_holdoff_ns;
-    S9xFxpakEnabled = true;
+    S9xRemexEnabled = true;
     quit.store(false);
     device_thread = std::thread([] { device->run(); });
-    std::atexit(S9xFxpakDeinit);
+    std::atexit(S9xRemexDeinit);
 }
 
-void S9xFxpakSetSDCard(const char *folder, uint32 capacity_mib)
+void S9xRemexSetSDCard(const char *folder, uint32 capacity_mib)
 {
     sd_card_folder = folder ? folder : "";
     sd_card_mib = capacity_mib;
 }
 
-const char *S9xFxpakSDFolder(void)
+const char *S9xRemexSDFolder(void)
 {
     return sd_folder_in_use.c_str();
 }
 
-void S9xFxpakDeinit(void)
+void S9xRemexDeinit(void)
 {
     if (!device)
         return;
@@ -2999,20 +2999,20 @@ void S9xFxpakDeinit(void)
     device->close_all();
     device.reset();
     sd_folder_in_use.clear();
-    S9xFxpakEnabled = false;
+    S9xRemexEnabled = false;
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif
 }
 
-void S9xFxpakSetFrontend(const S9xFxpakFrontend *fe)
+void S9xRemexSetFrontend(const S9xRemexFrontend *fe)
 {
     frontend.store(fe);
 }
 
-void S9xFxpakPollSlow(void)
+void S9xRemexPollSlow(void)
 {
-    const S9xFxpakFrontend *f = frontend.load();
+    const S9xRemexFrontend *f = frontend.load();
     FeKind kind;
     std::string path;
     {
@@ -3037,17 +3037,17 @@ void S9xFxpakPollSlow(void)
     fe.state = FE_DONE;
 }
 
-void S9xFxpakEnterMainLoopSlow(void)
+void S9xRemexEnterMainLoopSlow(void)
 {
     bus.lock();
 }
 
-void S9xFxpakLeaveMainLoopSlow(void)
+void S9xRemexLeaveMainLoopSlow(void)
 {
     bus.unlock();
 }
 
-bool S9xFxpakGetPPUSlow(uint16 addr, uint8 &byte)
+bool S9xRemexGetPPUSlow(uint16 addr, uint8 &byte)
 {
     if (addr >= 0xF000)
     {
@@ -3068,7 +3068,7 @@ bool S9xFxpakGetPPUSlow(uint16 addr, uint8 &byte)
     return false;
 }
 
-bool S9xFxpakSetPPUSlow(uint16 addr, uint8 byte)
+bool S9xRemexSetPPUSlow(uint16 addr, uint8 byte)
 {
     if (addr >= 0xF000)
         return true; // ROM
@@ -3083,7 +3083,7 @@ bool S9xFxpakSetPPUSlow(uint16 addr, uint8 byte)
     return false;
 }
 
-uint16 S9xFxpakNmiSlow(uint16 vector)
+uint16 S9xRemexNmiSlow(uint16 vector)
 {
     if (exe_active || !exe_present || emu_ns < hook_enable_at)
         return vector;
@@ -3091,13 +3091,13 @@ uint16 S9xFxpakNmiSlow(uint16 vector)
     return REMEX_CMD_EXE;
 }
 
-void S9xFxpakResetSlow(void)
+void S9xRemexResetSlow(void)
 {
     exe_exit();
     hook_enable_at = emu_ns + P.hook_holdoff_ns;
 }
 
-void S9xFxpakScanlineSlow(int32 master_cycles)
+void S9xRemexScanlineSlow(int32 master_cycles)
 {
     const double master_hz = Settings.PAL ? 21281370.0 : 21477272.0;
     emu_ns += master_cycles * 1e9 / master_hz;

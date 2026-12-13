@@ -27,7 +27,7 @@
 #include "memmap.h"
 #include "ppu.h"
 #include "fmt/format.h"
-#include "fxpak-remex/fxpak_remex.h"
+#include "remex/remex.h"
 
 static void check_pointer_timer();
 static bool idle_func();
@@ -78,26 +78,20 @@ int main(int argc, char *argv[])
     if (!Memory.Init() || !S9xInitAPU())
         exit(3);
 
-    // emulated FXPAK speaking Remex on 127.0.0.1 (SNES9X_FXPAK_PORT), with
-    // its SD card in the config folder
-    S9xFxpakSetSDCard((get_config_dir() + "/fxpak-sd").c_str(), gui_config->fxpak_sd_capacity_mib);
-    S9xFxpakInit();
-
-    top_level = new Snes9xWindow(gui_config);
-
-    // the host's reset and boot requests, run from idle_func
-    static const S9xFxpakFrontend fxpak_frontend = {
+    // Remex device (an emulated FXPAK) on 127.0.0.1 (SNES9X_REMEX_PORT), with
+    // its SD card in the config folder. The host's reset and boot requests
+    // run from idle_func, once the window exists: as the Reset and Open ROM
+    // Image menu commands.
+    static const S9xRemexFrontend remex_frontend = {
         [] { S9xSoftReset(); },
-        [](const char *path) -> bool {
-            Settings.Multi = false;
-            if (S9xOpenROM(path))
-                return false;
-            top_level->unpause_from_user();
-            return true;
-        },
+        [](const char *path) -> bool { return top_level->try_open_rom(path, false); },
         nullptr,
     };
-    S9xFxpakSetFrontend(&fxpak_frontend);
+    S9xRemexSetFrontend(&remex_frontend);
+    S9xRemexSetSDCard((get_config_dir() + "/remex-sd").c_str(), gui_config->remex_sd_capacity_mib);
+    S9xRemexInit();
+
+    top_level = new Snes9xWindow(gui_config);
 #ifdef GDK_WINDOWING_X11
     if (!is_x11())
         XInitThreads();
@@ -360,9 +354,9 @@ static void game_loop()
         else
             Settings.Mute &= ~0x80;
 
-        S9xFxpakEnterMainLoop();
+        S9xRemexEnterMainLoop();
         S9xMainLoop();
-        S9xFxpakLeaveMainLoop();
+        S9xRemexLeaveMainLoop();
 
         S9xNetplayPop();
     }
@@ -372,7 +366,7 @@ static bool idle_func()
 {
     check_pointer_timer();
     S9xProcessEvents(true);
-    S9xFxpakPoll();
+    S9xRemexPoll();
 
     if (Settings.Paused)
     {

@@ -1,5 +1,5 @@
 /*****************************************************************************\
-  Tests of sandbox_fs, the emulated FXPAK's SD card. Not part of the
+  Tests of sandbox_fs, the Remex device's SD card. Not part of the
   emulator build. On macOS or Linux:
 
     c++ -std=c++17 -o /tmp/sandbox_fs_test sandbox_fs.cpp sandbox_fs_test.cpp

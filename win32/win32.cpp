@@ -32,7 +32,7 @@
 #include <io.h>
 
 #include <math.h>
-#include "../fxpak-remex/fxpak_remex.h"
+#include "../remex/remex.h"
 
 struct SJoyState Joystick [16];
 uint32 joypads [8];
@@ -810,12 +810,12 @@ void S9xDetectJoypads()
                                               sizeof( JOYCAPS)) == JOYERR_NOERROR;
 }
 
-/* The emulated FXPAK's SD card folder: fxpak-sd in snes9x's own folder, as
+/* The Remex SD card folder: remex-sd in snes9x's own folder, as
    its other files, or in %APPDATA%\Snes9x when that folder cannot be
    written (such as under Program Files). The device creates it. */
-static std::string FxpakSDCardFolder()
+static std::string RemexSDCardFolder()
 {
-	std::wstring dir = std::wstring(S9xGetDirectoryT(DEFAULT_DIR)) + L"\\fxpak-sd";
+	std::wstring dir = std::wstring(S9xGetDirectoryT(DEFAULT_DIR)) + L"\\remex-sd";
 	DWORD a = GetFileAttributesW(dir.c_str());
 	if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
 		return std::string(WideToUtf8(dir.c_str()));
@@ -827,7 +827,7 @@ static std::string FxpakSDCardFolder()
 	}
 	wchar_t appdata[MAX_PATH];
 	if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, SHGFP_TYPE_CURRENT, appdata)))
-		dir = std::wstring(appdata) + L"\\Snes9x\\fxpak-sd";
+		dir = std::wstring(appdata) + L"\\Snes9x\\remex-sd";
 	return std::string(WideToUtf8(dir.c_str()));
 }
 
@@ -852,10 +852,10 @@ void InitSnes9x( void)
 	S9xCustomDisplayString = S9xWinDisplayString;
     Memory.Init();
 
-    // emulated FXPAK speaking Remex on 127.0.0.1 (SNES9X_FXPAK_PORT), with
+    // Remex device (an emulated FXPAK) on 127.0.0.1 (SNES9X_REMEX_PORT), with
     // its SD card in snes9x's folder or in %APPDATA%\Snes9x
-    S9xFxpakSetSDCard(FxpakSDCardFolder().c_str(), GUI.FxpakSDCapacityMiB);
-    S9xFxpakInit();
+    S9xRemexSetSDCard(RemexSDCardFolder().c_str(), GUI.RemexSDCapacityMiB);
+    S9xRemexInit();
 
 	extern void S9xPostRomInit();
 	Memory.PostRomInitFunc = S9xPostRomInit;

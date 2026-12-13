@@ -1,23 +1,23 @@
 # Planned: a virtual SD card in snes9x's own storage
 
 Status: implemented (2026-12-13); README.md "SD card" describes the result. Decisions taken on the
-open points: `SNES9X_FXPAK_SD_ROOT` stays as an override, and `SNES9X_FXPAK_SD_MIB` overrides the
+open points: `SNES9X_REMEX_SD_ROOT` stays as an override, and `SNES9X_REMEX_SD_MIB` overrides the
 capacity, both for tests; folders take no clusters (as remexsim); the used space is counted again on
 each `$61`, each open for writing and before a write is refused, rather than kept only
 incrementally, so files the user copies in count; win32 picks `%APPDATA%\Snes9x` when it cannot
 create a folder in snes9x's own.
 
-Today the emulated FXPAK serves the filesystem opcodes (`$60`–`$6F`, and `$07` boot) from whatever
-folder `SNES9X_FXPAK_SD_ROOT` names, and reports the host volume's free space. Rework this so the
+Today the emulated FXPAK (now named Remex in snes9x) serves the filesystem opcodes (`$60`–`$6F`, and `$07` boot) from whatever
+folder `SNES9X_REMEX_SD_ROOT` names, and reports the host volume's free space. Rework this so the
 emulator has its own virtual SD card:
 
 - **Where.** A folder in snes9x's per-user storage, created on first use, instead of a folder the
   user points at:
   - GTK (Linux, macOS): under the config folder `get_config_dir()` returns
-    (`$XDG_CONFIG_HOME/snes9x` or `~/.config/snes9x`), for example `.../snes9x/fxpak-sd/`.
+    (`$XDG_CONFIG_HOME/snes9x` or `~/.config/snes9x`), for example `.../snes9x/remex-sd/`.
   - win32: under snes9x's own folder (`S9xGetDirectoryT(DEFAULT_DIR)`), or `%APPDATA%\Snes9x` if
-    the program folder is not writable; for example `...\fxpak-sd\`.
-  Decide whether `SNES9X_FXPAK_SD_ROOT` stays as an override (useful for tests).
+    the program folder is not writable; for example `...\remex-sd\`.
+  Decide whether `SNES9X_REMEX_SD_ROOT` stays as an override (useful for tests).
 - **Size limit.** The card holds at most a configured capacity, default **32 GiB** (32768 MiB),
   enough for every ROM plus some MSU-1 tracks. A snes9x setting (in `snes9x.conf` for GTK, the
   registry/ini for win32) changes it in MiB, larger or smaller.

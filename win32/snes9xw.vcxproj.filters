@@ -51,10 +51,10 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\fxpak-remex\fxpak_remex.h">
+    <ClInclude Include="..\remex\remex.h">
       <Filter>Emu</Filter>
     </ClInclude>
-    <ClInclude Include="..\fxpak-remex\sandbox_fs.h">
+    <ClInclude Include="..\remex\sandbox_fs.h">
       <Filter>Emu</Filter>
     </ClInclude>
     <ClInclude Include="..\statemanager.h">
@@ -809,10 +809,10 @@
     <ClCompile Include="CCheatGroupDialog.cpp">
       <Filter>GUI</Filter>
     </ClCompile>
-    <ClCompile Include="..\fxpak-remex\fxpak_remex.cpp">
+    <ClCompile Include="..\remex\remex.cpp">
       <Filter>Emu</Filter>
     </ClCompile>
-    <ClCompile Include="..\fxpak-remex\sandbox_fs.cpp">
+    <ClCompile Include="..\remex\sandbox_fs.cpp">
       <Filter>Emu</Filter>
     </ClCompile>
   </ItemGroup>

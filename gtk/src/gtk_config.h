@@ -122,8 +122,8 @@ class Snes9xConfig
     bool netplay_activated;
     bool netplay_server_up;
 
-    /* Emulated FXPAK (SNES9X_FXPAK_PORT) */
-    int fxpak_sd_capacity_mib;
+    /* Remex device (SNES9X_REMEX_PORT) */
+    int remex_sd_capacity_mib;
 
     /* Operational */
     std::vector<std::string> sound_drivers;

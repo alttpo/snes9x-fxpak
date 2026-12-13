@@ -1,5 +1,5 @@
 /*****************************************************************************\
-  The emulated FXPAK's SD card: one folder on the host computer, served with
+  The Remex device's SD card: one folder on the host computer, served with
   FAT's behaviour, for the Remex filesystem opcodes $60-$6F (the sd2snes
   firmware's src/REMEX.md, sections 10 and 14.1).
 

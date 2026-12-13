@@ -7,7 +7,7 @@
 #include "snes9x.h"
 #include "memmap.h"
 #include "apu/apu.h"
-#include "fxpak-remex/fxpak_remex.h"
+#include "remex/remex.h"
 
 // for "Magic WDM" features
 #ifdef DEBUGGER	
@@ -2702,7 +2702,7 @@ void S9xOpcode_NMI (void)
 		{
 			uint16	addr = S9xGetWord(0xFFEA);
 			OpenBus = addr >> 8;
-			addr = S9xFxpakNmi(addr);
+			addr = S9xRemexNmi(addr);
 			S9xSetPCBase(addr);
 		}
 	#endif

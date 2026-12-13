@@ -40,7 +40,7 @@
 #include "cpuexec.h"
 #include "snapshot.h"
 #include "netplay.h"
-#include "fxpak-remex/fxpak_remex.h"
+#include "remex/remex.h"
 
 static Glib::RefPtr<Gtk::FileFilter> get_save_states_file_filter()
 {
@@ -251,10 +251,10 @@ void Snes9xWindow::connect_signals()
         show_rom_info();
     });
 
-    // the emulated FXPAK's SD card, while it runs (SNES9X_FXPAK_PORT)
-    get_object<Gtk::MenuItem>("fxpak_sd_item")->set_visible(*S9xFxpakSDFolder() != '\0');
-    get_object<Gtk::MenuItem>("fxpak_sd_item")->signal_activate().connect([&] {
-        open_fxpak_sd_folder();
+    // the Remex SD card, while it runs (SNES9X_REMEX_PORT)
+    get_object<Gtk::MenuItem>("remex_sd_item")->set_visible(*S9xRemexSDFolder() != '\0');
+    get_object<Gtk::MenuItem>("remex_sd_item")->signal_activate().connect([&] {
+        open_remex_sd_folder();
     });
 
     get_object<Gtk::MenuItem>("sync_clients_item")->signal_activate().connect([&] {
@@ -691,7 +691,7 @@ std::string Snes9xWindow::open_rom_dialog(bool run)
     return filename;
 }
 
-bool Snes9xWindow::try_open_rom(const std::string &filename)
+bool Snes9xWindow::try_open_rom(const std::string &filename, bool report_errors)
 {
     pause_from_focus_change();
 
@@ -699,9 +699,12 @@ bool Snes9xWindow::try_open_rom(const std::string &filename)
 
     if (S9xOpenROM(filename.c_str()))
     {
-        std::string message = _("Couldn't load file: ") + filename;
-        Gtk::MessageDialog msg(*window.get(), message, false, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_CLOSE, true);
-        msg.run();
+        if (report_errors)
+        {
+            std::string message = _("Couldn't load file: ") + filename;
+            Gtk::MessageDialog msg(*window.get(), message, false, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_CLOSE, true);
+            msg.run();
+        }
         unpause_from_focus_change();
         return false;
     }
@@ -843,9 +846,9 @@ void Snes9xWindow::set_menu_item_selected(const char *name)
     get_object<Gtk::CheckMenuItem>(name)->set_active(true);
 }
 
-void Snes9xWindow::open_fxpak_sd_folder()
+void Snes9xWindow::open_remex_sd_folder()
 {
-    std::string folder = S9xFxpakSDFolder();
+    std::string folder = S9xRemexSDFolder();
     if (folder.empty())
         return;
     try

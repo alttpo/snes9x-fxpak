@@ -277,8 +277,8 @@ struct sGUI {
 
 	bool AddToRegistry;
 
-	// the emulated FXPAK's SD card size, in MiB (fxpak-remex)
-	unsigned int FxpakSDCapacityMiB;
+	// the Remex SD card size, in MiB (remex/)
+	unsigned int RemexSDCapacityMiB;
 };
 
 //TURBO masks

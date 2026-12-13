@@ -1,5 +1,5 @@
 /*****************************************************************************\
-  The emulated FXPAK's SD card. See sandbox_fs.h.
+  The Remex device's SD card. See sandbox_fs.h.
 \*****************************************************************************/
 
 #include "sandbox_fs.h"

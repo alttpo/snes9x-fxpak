@@ -468,7 +468,7 @@
 #define ID_FILE_SAVE_SRAM_DATA          40089
 #define ID_RECENT_DUMMY                 40090
 #define IDM_ROM_INFO                    40094
-#define ID_FILE_FXPAK_SD_FOLDER         40189
+#define ID_FILE_REMEX_SD_FOLDER         40189
 #define ID_SOUND_32000HZ                40095
 #define ID_TURBO_START                  40096
 #define ID_TURBO_SELECT                 40097

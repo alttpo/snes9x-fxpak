@@ -14,7 +14,7 @@
 #include "controls.h"
 #include "movie.h"
 #include "display.h"
-#include "fxpak-remex/fxpak_remex.h"
+#include "remex/remex.h"
 #ifdef NETPLAY_SUPPORT
 #include "netplay.h"
 #endif
@@ -210,7 +210,7 @@ void S9xFixColourBrightness (void)
 void S9xSetPPU (uint8 Byte, uint16 Address)
 {
 	// MAP_PPU: $2000-$3FFF
-	if (S9xFxpakSetPPU(Address, Byte))
+	if (S9xRemexSetPPU(Address, Byte))
 		return;
 
 	if (CPU.InDMAorHDMA)
@@ -997,9 +997,9 @@ void S9xSetPPU (uint8 Byte, uint16 Address)
 uint8 S9xGetPPU (uint16 Address)
 {
 	// MAP_PPU: $2000-$3FFF
-	uint8	fxpak_byte;
-	if (S9xFxpakGetPPU(Address, fxpak_byte))
-		return (fxpak_byte);
+	uint8	remex_byte;
+	if (S9xRemexGetPPU(Address, remex_byte))
+		return (remex_byte);
 	if (Settings.MSU1 && (Address & 0xfff8) == 0x2000)
 		return (S9xMSU1ReadPort(Address & 7));
 	else
