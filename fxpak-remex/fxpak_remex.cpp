@@ -14,8 +14,9 @@
   The device runs in wall-clock time, so that a host on the other end of the
   connection sees real latencies. The MCU has a clock, `vclock`, that every
   modelled operation (an FPGA memory access, a USB interrupt) advances by its
-  cost; when vclock gets more than PACE_AHEAD_NS ahead of the wall clock the
-  thread sleeps until the wall clock catches up. The USB bus is modelled
+  cost; when vclock gets more than 2 * PACE_AHEAD_NS ahead of the wall clock
+  the thread sleeps until it is PACE_AHEAD_NS ahead (the lead absorbs the
+  OS's oversleeping). The USB bus is modelled
   lazily: whenever the MCU's clock moves, the bus is advanced to it, moving
   one 64-byte packet per slot between the host connection and the endpoints.
 
@@ -56,6 +57,10 @@
 #include <vector>
 
 #include <errno.h>
+#ifdef __APPLE__
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -131,39 +136,46 @@ ns_t wall_ns()
  * timing model
  *****************************************************************************/
 
-/* Defaults model the FXPAK Pro with the STM32F401 MCU (sd2snes mk3-stm32);
-   the LPC1754 build is within a few percent. All can be overridden from the
+/* Defaults model the FXPAK Pro rev B (LPC1756 at 96 MHz, sd2snes mk3) as
+   measured with the firmware's DWT cycle counters and from a host
+   (sd2snes src/REMEX-FS-HANDOFF.md 8.3 and 8.4). The STM32F401 build
+   (mk3-stm32) has not been measured. All can be overridden from the
    environment (see read_params). */
 struct Params
 {
-    /* One byte of an auto-incrementing FPGA memory read or write. The MCU
-       runs SPI1 at APB2/2 = 42 MHz, so the byte itself takes 190 ns; around it
-       spi_rx_byte waits for BSY and RXNE, FPGA_WAIT_RDY spends 16 NOPs and
-       polls the FPGA's ready line, and the FPGA serves the access in the next
-       free slot of the SNES bus (one or two per SNES CPU cycle of 6-12 master
-       clocks) plus ROM_CYCLE_LEN+2 FPGA clocks. About 0.75 us per byte, or
-       1.3 MB/s. */
-    ns_t read_byte_ns = 750;
-    ns_t write_byte_ns = 750;
-    /* Starting a block access: set_mcu_addr (select, wait ready, 4 bytes,
-       deselect), select, and the READ/WRITE command byte. */
-    ns_t access_setup_ns = 2500;
+    /* One byte of an auto-incrementing FPGA memory read: sram_readblock
+       waits on FPGA_WAIT_RDY for every byte, about 160 cycles (1.67 us), and
+       the rest of the send path adds about 20 cycles. Measured end to end:
+       large reads at about 490 KiB/s, and a watcher delivers every frame up
+       to 8192 bytes per frame (8448: 97.5% of frames). */
+    ns_t read_byte_ns = 1800;
+    /* Writes use the same FPGA_WAIT_RDY loop; not measured separately. */
+    ns_t write_byte_ns = 1800;
+    /* Starting a block access: sram_readblock's own cost (about 4.5 us) plus
+       set_mcu_addr (2.8 us). */
+    ns_t access_setup_ns = 7300;
 
     /* The full-speed bus carries at most 19 64-byte bulk packets per 1 ms
        frame; hosts typically schedule fewer for one CDC device. 17 packets
        per frame is about 1.09 MB/s, shared by both directions. */
     ns_t usb_packet_ns = MS / 17;
-    /* MCU time the USB interrupt takes to move one packet between the OTG
-       FIFO and a ring. */
-    ns_t usb_irq_ns = 1500;
+    /* MCU time the USB interrupt takes to move one packet between the
+       endpoint and a ring: USB_WriteEP is about 7 cycles per byte (4.8 us
+       for 64 bytes), plus the interrupt's entry and bookkeeping. */
+    ns_t usb_irq_ns = 5 * US;
     /* Host latency: a write that finds the OUT direction idle starts at the
-       next 1 ms USB frame. Back-to-back (pipelined) writes are not delayed.
-       IN needs no such delay: the host keeps a read pending and polls. */
-    ns_t usb_out_align_ns = MS;
+       next USB frame boundary, this far apart. Off by default: a 16-byte
+       read round trip measured 0.24-0.28 ms on macOS, well inside one 1 ms
+       frame. */
+    ns_t usb_out_align_ns = 0;
 
     /* One pass of the game loop besides the USB handler: cli_entrycheck,
-       sram_reliable, the SNES reset state over SPI. */
-    ns_t main_pass_ns = 10 * US;
+       the SNES reset state over SPI. Measured: 52 us for an idle pass. */
+    ns_t main_pass_ns = 50 * US;
+    /* sram_reliable (256 sram_readlong calls, measured 3.01 ms) runs in the
+       game loop every 100 ms; until firmware 9346d85 it ran every pass. */
+    ns_t reliable_ns = 3 * MS;
+    ns_t reliable_interval_ns = 100 * MS;
     /* snes_main_loop (SRAM CRC for auto-save) runs every 26 ticks of 10 ms. */
     ns_t main_loop_interval_ns = 260 * MS;
     /* Menu loop: sleep_ms(20) per pass. */
@@ -197,8 +209,8 @@ struct Params
 
 Params P;
 
-/* How far the device's clock may run ahead of the wall clock before it
-   sleeps, and how far ahead of / behind the wall clock emulated time may get
+/* How far the device's clock stays ahead of the wall clock when it sleeps
+   (it sleeps at twice this), and how far ahead of / behind the wall clock emulated time may get
    before the emulator sleeps / gives up catching up. */
 const ns_t PACE_AHEAD_NS = 1 * MS;
 const ns_t EMU_AHEAD_NS = 1 * MS;
@@ -427,8 +439,8 @@ struct remex_watcher
     uint8_t mask; // 2^k - 1; 0 for k = 0, which fires on every change of b
     uint8_t n;
     uint8_t set;
-    uint8_t prev; // k >= 1: condition held at the last evaluation; k = 0: last b
-    uint8_t skipped;
+    uint8_t last; // b at the last evaluation (or at registration)
+    uint8_t skipped; // matching frames skipped since the last event
 };
 
 inline uint32_t region_addr(remex_region_t r) { return r & 0xFFFFFF; }
@@ -493,6 +505,8 @@ class Device
     void cdc_poll() { rx_pump(); tx_try(); }
     uint32_t rx_read(uint8_t *dst, uint32_t n);
     uint32_t tx_write(const uint8_t *src, uint32_t n);
+    uint8_t *tx_reserve(uint32_t want, uint32_t *n);
+    void tx_commit(uint32_t n);
     void tx_flush_now() { tx_flush = true; cdc_poll(); }
     bool tx_idle() const { return tx.avail() == 0 && !tx_busy; }
 
@@ -518,6 +532,7 @@ class Device
     int8_t autosave_override = -1;
     bool autosave_enabled() const { return autosave_override >= 0 ? autosave_override : P.autosave; }
     ns_t next_main_loop = 0;
+    ns_t next_reliable = 0;
     uint32_t sram_offset = 0, diffcount = 0, samecount = 0, didnotsave = 0;
     uint64_t sram_crc = 0, sram_crc_old = 0;
     void snes_main_loop();
@@ -555,6 +570,7 @@ class Device
     void remex_reply_u8(uint8_t op, uint8_t seq, uint8_t status, uint8_t value);
     void remex_fail(uint8_t op, uint8_t seq, uint32_t remaining, uint8_t status);
     int remex_rx_fixed(uint8_t op, uint8_t seq, uint16_t len, uint8_t *dst, uint16_t want);
+    int remex_tx_mem(uint32_t addr, uint32_t size);
     int remex_tx_regions(const remex_region_t *regions, uint8_t count);
     int remex_rx_region_write(uint32_t addr, uint16_t size);
     uint8_t remex_state_flags();
@@ -577,7 +593,8 @@ class Device
     void remex_watch_remove(uint8_t wid);
     void op_watch_remove(uint8_t op, uint8_t seq, uint16_t len);
     void op_watch_clear(uint8_t op, uint8_t seq, uint16_t len);
-    void remex_watch_fire(uint8_t wid, uint8_t b);
+    void remex_skip_add(remex_watcher *w, uint32_t n);
+    bool remex_watch_fire(uint8_t wid, uint8_t b);
     void remex_watch_pass();
     void remex_dispatch(uint8_t op, uint8_t seq, uint16_t len);
     void remex_reset();
@@ -977,6 +994,36 @@ uint32_t Device::tx_write(const uint8_t *src, uint32_t n)
     return n;
 }
 
+/* CDC_TxReserve: contiguous free space at the head of the transmit ring, for
+   filling in place (then tx_commit). Returns the space and its size in *n,
+   or n = 0 if it is smaller than min(want, TX_MIN_RESERVE) and could grow by
+   waiting: a space cut short by the end of the ring is always returned. */
+const uint32_t TX_MIN_RESERVE = 256;
+
+uint8_t *Device::tx_reserve(uint32_t want, uint32_t *n)
+{
+    uint32_t off = tx.head & (tx.size - 1);
+    uint32_t contig = tx.size - off;
+    uint32_t min = want < TX_MIN_RESERVE ? want : TX_MIN_RESERVE;
+    uint32_t got = std::min(tx.space(), contig);
+    if (got > want)
+        got = want;
+    if (got < min && got < contig)
+        got = 0;
+    *n = got;
+    return &tx.buf[off];
+}
+
+/* CDC_TxCommit: queue n bytes written in place at the space tx_reserve
+   returned. */
+void Device::tx_commit(uint32_t n)
+{
+    tx.head += n;
+    // start sending as soon as a full packet is queued
+    if (!tx_busy && tx.avail() >= USB_PKT)
+        cdc_poll();
+}
+
 /*****************************************************************************
  * MCU time
  *****************************************************************************/
@@ -990,12 +1037,15 @@ void Device::spend(ns_t ns)
     pace();
 }
 
-/* Sleep while the MCU's clock is too far ahead of the wall clock. */
+/* Sleep while the MCU's clock is more than 2 * PACE_AHEAD_NS ahead of the
+   wall clock. */
 void Device::pace()
 {
     ns_t ahead = vclock - wall_ns();
-    if (ahead > PACE_AHEAD_NS)
-        std::this_thread::sleep_for(std::chrono::nanoseconds(ahead));
+    // sleep down to PACE_AHEAD_NS ahead, not to 0: the lead left absorbs
+    // the OS's oversleeping, which would otherwise be lost MCU time
+    if (ahead > 2 * PACE_AHEAD_NS)
+        std::this_thread::sleep_for(std::chrono::nanoseconds(ahead - PACE_AHEAD_NS));
 }
 
 /* The MCU waits for the USB bus (CDC_Poll in a loop). If the bus has a packet
@@ -1171,6 +1221,8 @@ void Device::snes_main_loop()
         std::vector<uint8_t> data(crc_bytes);
         mem_copy(data.data(), 0xE00000 + sram_offset, crc_bytes, false);
         spend(P.access_setup_ns + crc_bytes * P.read_byte_ns);
+        // sram_reliable, checked before saving
+        spend(P.reliable_ns);
         // FNV-1a stands in for the CRC: only change detection matters
         uint64_t h = sram_crc ? sram_crc : 1469598103934665603ull;
         for (uint8_t c : data)
@@ -1388,21 +1440,46 @@ int Device::remex_rx_fixed(uint8_t op, uint8_t seq, uint16_t len, uint8_t *dst, 
     return remex_rx(dst, want);
 }
 
+/* send size bytes of FPGA memory at addr, read straight into the transmit
+   ring */
+int Device::remex_tx_mem(uint32_t addr, uint32_t size)
+{
+    sync();
+    ns_t last = vclock;
+    while (size)
+    {
+        if (remex_should_stop())
+            return -1;
+        uint32_t n;
+        uint8_t *dst = tx_reserve(size, &n);
+        if (n)
+        {
+            sram_readblock(dst, addr, (uint16_t)n);
+            tx_commit(n);
+            addr += n;
+            size -= n;
+            last = vclock;
+            continue;
+        }
+        cdc_poll();
+        if (vclock - last > STALL_NS)
+        {
+            logf("stall: host stopped reading");
+            remex_abort = true;
+            return -1;
+        }
+        wait_io(1 * MS, true);
+    }
+    return 0;
+}
+
+/* send the bytes of a list of regions */
 int Device::remex_tx_regions(const remex_region_t *regions, uint8_t count)
 {
     for (uint8_t i = 0; i < count; i++)
     {
-        uint32_t addr = region_addr(regions[i]);
-        uint16_t size = region_size(regions[i]);
-        while (size)
-        {
-            uint16_t chunk = size < sizeof(remex_buf) ? size : sizeof(remex_buf);
-            sram_readblock(remex_buf, addr, chunk);
-            if (remex_tx(remex_buf, chunk))
-                return -1;
-            addr += chunk;
-            size -= chunk;
-        }
+        if (remex_tx_mem(region_addr(regions[i]), region_size(regions[i])))
+            return -1;
     }
     return 0;
 }
@@ -1805,7 +1882,8 @@ void Device::op_watch_add(uint8_t op, uint8_t seq, uint16_t len)
     w->n = n;
     w->set = set;
     w->skipped = 0;
-    w->prev = k ? ((sram_readbyte(b_addr) & w->mask) == n) : sram_readbyte(b_addr);
+    // the current value of b does not fire, even if it matches
+    w->last = sram_readbyte(b_addr);
     w->used = 1;
     remex_sets[set].refs++;
     remex_watcher_count++;
@@ -1846,67 +1924,89 @@ void Device::op_watch_clear(uint8_t op, uint8_t seq, uint16_t len)
     remex_reply(op, seq, REMEX_OK);
 }
 
-void Device::remex_watch_fire(uint8_t wid, uint8_t b)
+void Device::remex_skip_add(remex_watcher *w, uint32_t n)
+{
+    uint32_t s = w->skipped + n;
+    w->skipped = s > 255 ? 255 : s;
+    stats.skips += n;
+}
+
+/* Fire watcher wid for b: send an event, or count a skip if the host is
+   behind. Returns true if an event was sent. */
+bool Device::remex_watch_fire(uint8_t wid, uint8_t b)
 {
     remex_watcher *w = &remex_watchers[wid];
     remex_set *set = &remex_sets[w->set];
 
+    // skip rather than block when the host is behind
     if (tx.space() < tx.size / 2)
     {
-        if (w->skipped < 255)
-            w->skipped++;
-        stats.skips++;
-        return;
+        remex_skip_add(w, 1);
+        return false;
     }
     stats.events++;
     if (remex_tx_header(REMEX_OP_WATCH_EVENT, remex_oob_seq++, REMEX_OK, 3 + set->total))
-        return;
+        return true;
     uint8_t p[3] = { wid, b, w->skipped };
     w->skipped = 0;
     if (remex_tx(p, 3))
-        return;
+        return true;
     remex_tx_regions(&remex_pool[set->start], set->count);
+    return true;
 }
 
+/* How many values strictly between last and b, counting upward modulo 256,
+   match (v & mask) == n: the matching frames b passed over, if it counts
+   frames. */
+static uint32_t remex_watch_passed(const remex_watcher *w, uint8_t last, uint8_t b)
+{
+    uint32_t d = (uint8_t)(b - last);
+    uint32_t period = (uint32_t)w->mask + 1;
+    // first step t >= 1 with ((last + t) & mask) == n
+    uint32_t t0 = ((uint8_t)(w->n - last - 1) & w->mask) + 1;
+    if (d < 1 + t0)
+        return 0;
+    return (d - 1 - t0) / period + 1;
+}
+
+/* One evaluation pass over all watchers, in ascending wid order. Watchers
+   with the same b_addr share one read of b until an event is sent; after
+   that b is read again, so that each event's b is current when its set is
+   read, however long earlier events took. */
 void Device::remex_watch_pass()
 {
-    uint8_t b[REMEX_MAX_WATCHERS];
+    uint32_t cache_addr[REMEX_MAX_WATCHERS];
+    uint8_t cache_val[REMEX_MAX_WATCHERS];
+    uint8_t cached = 0;
     uint8_t i, j;
 
     if (!remex_watcher_count)
         return;
-
-    for (i = 0; i < REMEX_MAX_WATCHERS; i++)
-    {
-        if (!remex_watchers[i].used)
-            continue;
-        for (j = 0; j < i; j++)
-        {
-            if (remex_watchers[j].used && remex_watchers[j].b_addr == remex_watchers[i].b_addr)
-                break;
-        }
-        b[i] = (j < i) ? b[j] : sram_readbyte(remex_watchers[i].b_addr);
-    }
 
     for (i = 0; i < REMEX_MAX_WATCHERS && !remex_abort; i++)
     {
         remex_watcher *w = &remex_watchers[i];
         if (!w->used)
             continue;
-        if (!w->mask)
+
+        uint8_t b;
+        for (j = 0; j < cached && cache_addr[j] != w->b_addr; j++)
+            ;
+        if (j < cached)
+            b = cache_val[j];
+        else
         {
-            // k = 0: every change of b
-            if (b[i] != w->prev)
-            {
-                w->prev = b[i];
-                remex_watch_fire(i, b[i]);
-            }
-            continue;
+            b = sram_readbyte(w->b_addr);
+            cache_addr[cached] = w->b_addr;
+            cache_val[cached++] = b;
         }
-        uint8_t match = ((b[i] & w->mask) == w->n);
-        if (match && !w->prev)
-            remex_watch_fire(i, b[i]);
-        w->prev = match;
+
+        if (b == w->last)
+            continue;
+        remex_skip_add(w, remex_watch_passed(w, w->last, b));
+        w->last = b;
+        if ((b & w->mask) == w->n && remex_watch_fire(i, b))
+            cached = 0;
     }
 }
 
@@ -2419,9 +2519,15 @@ void Device::print_stats()
 
 void Device::run()
 {
+#ifdef __APPLE__
+    // a lower QoS lets macOS coalesce this thread's timers, oversleeping
+    // pace() by most of a millisecond
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     vclock = wall_ns();
     bus_time = vclock;
     next_main_loop = vclock;
+    next_reliable = vclock;
     next_stats = vclock + P.stats_interval_ns;
 
     while (!quit.load())
@@ -2440,6 +2546,11 @@ void Device::run()
         if (in_game)
         {
             spend(P.main_pass_ns);
+            if (vclock >= next_reliable)
+            {
+                next_reliable = vclock + P.reliable_interval_ns;
+                spend(P.reliable_ns);
+            }
             if (vclock >= next_main_loop)
             {
                 next_main_loop = vclock + P.main_loop_interval_ns;
@@ -2483,6 +2594,8 @@ void read_params()
     env_ns("SNES9X_FXPAK_READ_NS", P.read_byte_ns);
     env_ns("SNES9X_FXPAK_WRITE_NS", P.write_byte_ns);
     env_ns("SNES9X_FXPAK_SETUP_NS", P.access_setup_ns);
+    env_ns("SNES9X_FXPAK_PASS_NS", P.main_pass_ns);
+    env_ns("SNES9X_FXPAK_RELIABLE_NS", P.reliable_ns);
     env_ns("SNES9X_FXPAK_USB_IRQ_NS", P.usb_irq_ns);
     env_ns("SNES9X_FXPAK_USB_OUT_ALIGN_NS", P.usb_out_align_ns);
     env_ns("SNES9X_FXPAK_CMD_SETUP_NS", P.cmd_setup_ns);

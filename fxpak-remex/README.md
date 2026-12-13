@@ -98,31 +98,54 @@ their own (build instructions at its top).
 The device runs on its own thread in wall-clock time. The protocol code is a near line-for-line
 port of the firmware's `remex.c`, running on the same rings (512 bytes in, 1 KiB out), endpoints,
 flush and flow-control rules as `cdcuser.c`. So request ordering, watcher skipping when the transmit
-ring is half full, the 1 s stall timeout and DTR resets behave as on hardware.
+ring is half full, the 1 s stall timeout and DTR resets behave as on hardware. Region reads go
+straight into the transmit ring in pieces of at least 256 bytes (`CDC_TxReserve`/`CDC_TxCommit`), as
+the firmware does since `9346d85`.
 
-Timing (defaults; FXPAK Pro, STM32F401):
+Watchers follow REMEX.md section 8.4 as of firmware `32dec34`: each watcher keeps the last `b` it
+saw and fires when `b` changes to a matching value; `b` is read again after every event in a pass;
+and the matching values `b` passed over since the last evaluation count as skips. So every
+matching frame of a counter that goes up by 1 per frame is either delivered or counted in
+`skipped`.
+
+Timing defaults model the FXPAK Pro rev B (LPC1756), as measured on hardware (sd2snes
+`src/REMEX-FS-HANDOFF.md` sections 8.1–8.4). The STM32F401 variant has not been measured.
 
 | What | Default | Override |
 |---|---|---|
-| FPGA memory read, per byte | 750 ns | `SNES9X_FXPAK_READ_NS` |
-| FPGA memory write, per byte | 750 ns | `SNES9X_FXPAK_WRITE_NS` |
-| Starting a block access (`set_mcu_addr` + command) | 2.5 µs | `SNES9X_FXPAK_SETUP_NS` |
+| FPGA memory read, per byte (`FPGA_WAIT_RDY` per byte, plus the send path) | 1.8 µs | `SNES9X_FXPAK_READ_NS` |
+| FPGA memory write, per byte (not measured; same loop as reads) | 1.8 µs | `SNES9X_FXPAK_WRITE_NS` |
+| Starting a block access (`sram_readblock` + `set_mcu_addr`) | 7.3 µs | `SNES9X_FXPAK_SETUP_NS` |
 | USB full-speed bulk, 64-byte packets shared by both directions | 17 per ms (1.09 MB/s) | `SNES9X_FXPAK_USB_PACKETS_PER_MS` |
-| MCU time per packet in the USB interrupt | 1.5 µs | `SNES9X_FXPAK_USB_IRQ_NS` |
-| A host write on an idle bus waits for the next USB frame | 1 ms | `SNES9X_FXPAK_USB_OUT_ALIGN_NS` (0 = off) |
+| MCU time per packet in the USB interrupt (`USB_WriteEP` about 7 cycles/byte) | 5 µs | `SNES9X_FXPAK_USB_IRQ_NS` |
+| A host write on an idle bus waits for the next USB frame | off | `SNES9X_FXPAK_USB_OUT_ALIGN_NS` (e.g. 1000000) |
+| One pass of the game loop, besides USB and watchers | 50 µs | `SNES9X_FXPAK_PASS_NS` |
+| `sram_reliable()`, every 100 ms in the game loop and before each auto-save check | 3 ms | `SNES9X_FXPAK_RELIABLE_NS` |
 | CMD space (FPGA block RAM): setting the address | 600 ns | `SNES9X_FXPAK_CMD_SETUP_NS` |
 | CMD space, per byte | 500 ns | `SNES9X_FXPAK_CMD_NS` |
 | NMI hook hold-off after a SNES reset (`enable_hook_holdoff`) | 10 s | `SNES9X_FXPAK_HOOK_HOLDOFF_MS` (0 = off) |
 
-The game loop's other work is modelled too: about 10 µs per pass, and every 260 ms a CRC of up to
-64 KiB of SRAM for auto-save, plus an SD-card write stall (30 ms + 0.5 µs/byte) when the firmware
+The game loop's other work is modelled too: the pass and `sram_reliable()` above, and every 260 ms
+a CRC of up to 64 KiB of SRAM (at the read rate) for auto-save, plus an SD-card write stall (30 ms + 0.5 µs/byte) when the firmware
 would save. `SNES9X_FXPAK_AUTOSAVE=0` stands for `enable_autosave = false` in the config file.
 With no game loaded the device runs the menu loop (one pass per 20 ms).
 
 `$03` (sync SRAM) writes the game's real `.srm` file.
 
-Measured with the defaults: about 965 KiB/s for pipelined bulk reads, and 1.0 ms per round trip
-for one small read at a time.
+Measured with the defaults on macOS (ALTTP running), against the FXPAK Pro:
+
+| | Emulator | FXPAK Pro |
+|---|---|---|
+| 16-byte read, one at a time | 0.27 ms per round trip | 0.24–0.28 ms |
+| 100 pipelined 272-byte set reads | 495 KiB/s | |
+| Pipelined 15 × 256-byte inline reads | 461 KiB/s | 466 KiB/s (before `9346d85`) |
+| `k = 0` watcher, bytes per frame | 4 KiB: 99% of frames; 8 KiB: 94% | 8 KiB: every frame; 8.25 KiB: 97.5% |
+
+Near the 8 KiB limit the emulator loses a few percent more frames than the hardware, to wall-clock
+jitter on the host; those frames are reported in `skipped`. The device thread sleeps down to 1 ms
+ahead of the wall clock, not to 0, so that the operating system oversleeping does not lose MCU time;
+on macOS it also runs at the user-interactive QoS class, without which timers are coalesced by most
+of a millisecond.
 
 ## Emulation pacing
 
