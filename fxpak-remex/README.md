@@ -28,6 +28,71 @@ without any effect, so checking whether the port is listening does not disturb a
 
 The sd2snes repo's `utils/remextest.py tcp:127.0.0.1:24940` runs the protocol checks against it.
 
+## SD card (filesystem opcodes)
+
+The filesystem opcodes `$60`–`$6F` (REMEX.md section 10) are served from one folder on the computer,
+which stands in for the FXPAK's SD card:
+
+    SNES9X_FXPAK_PORT=24940 SNES9X_FXPAK_SD_ROOT=~/fxpak-sd snes9x-gtk game.sfc
+
+Put the ROMs, MSU-1 files and anything else a host should see there. The folder is resolved once at
+startup (it may be a link) and must exist. With the variable unset, or set to something that is not
+a folder, the filesystem is off: hello's `features` bit 0 is clear and `$60`–`$6F` answer
+`NOT_AVAILABLE`. The device never falls back to another folder, such as the ROM's or the current
+one.
+
+The device gives no access outside that folder (REMEX.md section 14.1). The code is in
+`sandbox_fs.cpp`, apart from the protocol port so that it can be reviewed on its own:
+
+- Every path is checked against the rules of section 10.3 before it is used: absolute, UTF-8,
+  characters code page 1252 can represent, no `.` or `..` components, none of `"*:<>?\|` or
+  control characters. That already excludes drive letters, `\` and alternate data streams.
+- Paths are resolved one component at a time from the root folder, matching names case-insensitively
+  as FAT does, also on a case-sensitive file system. Symbolic links, Windows junctions and other
+  reparse points, FIFOs, devices and sockets are treated as missing: they are left out of listings,
+  and a path through one gives `FR_NO_FILE` or `FR_NO_PATH`. Files are opened with `O_NOFOLLOW`
+  where the platform has it.
+- Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with any extension
+  and in any case) are `BAD_PATH` on every platform.
+- `/` cannot be removed or renamed.
+
+The device listens on 127.0.0.1 only, so any program that could connect to it already runs as the
+user. Swapping folders for links while a request runs is not defended against beyond these checks.
+
+FAT behaviour, so that hosts see what the FXPAK does:
+
+- Names keep the case they were created with; a rename that changes only the case works.
+- Files are limited to 4 GiB − 1; a larger file reports that size.
+- Modification times are FAT local date and time, at 2-second resolution. A file written through a
+  handle gets the current time when the handle is closed.
+- Attributes: folder, archive, and read-only (on Windows also hidden and system). On macOS and Linux
+  read-only is the owner's write permission; `$66` sets it there, and ignores hidden, system and
+  archive.
+- Locking among handles as FatFs's `_FS_LOCK`: many readers or one writer per file, and no removing
+  or renaming an open file or folder (`FR_LOCKED`).
+- Free space is the host volume's, in 32 KiB clusters.
+- Limits as the firmware plans them: 8 handles, 2 open files, 2 open folders, `max_path` 255,
+  `max_io` 4096, `max_crc` 65536.
+- While a game runs, at most one filesystem request per pass of the main loop.
+
+Differences from the FXPAK:
+
+- Names that are not valid path components (for example ones with characters outside code page
+  1252, or ending with a dot) are left out of listings: there is no 8.3 short name to show instead.
+  On macOS, names stored decomposed (an `e` followed by a combining accent) count as such names.
+- Windows device names are refused, as above; the FXPAK allows them.
+- The host may refuse what FAT allows, such as writing a file another program has open; that gives
+  `FR_DENIED` or `FR_LOCKED`.
+- MSU-1 is not emulated, so nothing answers `BUSY`.
+
+SD card timing is not modelled unless set: `SNES9X_FXPAK_SD_NS` is the time each filesystem request
+(`$61`–`$6F`) takes on the card, and `SNES9X_FXPAK_SD_BYTE_NS` the time per byte read, written or
+checksummed. The MCU is blocked meanwhile, as on hardware; the USB interrupt runs.
+
+`remextest.py tcp:127.0.0.1:24940 --fs --fs-root ~/fxpak-sd` runs the filesystem checks, including
+links that try to reach outside the folder. `sandbox_fs_test.cpp` tests the containment rules on
+their own (build instructions at its top).
+
 ## What is modelled
 
 The device runs on its own thread in wall-clock time. The protocol code is a near line-for-line
@@ -103,7 +168,8 @@ and exit.
 
 - Legacy protocol commands, apart from the Remex escape. Any other legacy command block gets a
   legacy error response.
-- MSU-1 (so `$03` never returns `BUSY`), the reset button, and the shadow WRAM's snooping.
+- MSU-1 (so `$03` and the filesystem opcodes never return `BUSY`), the reset button, and the shadow
+  WRAM's snooping.
 - The in-game hook at `$2A10` (button combos, WRAM cheats, savestates), and the FPGA's choice of
   NMI or IRQ for its hooks. The exec hook always uses NMI.
 

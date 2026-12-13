@@ -8,7 +8,8 @@
   real device. See fxpak-remex/README.md.
 
   Enabled by setting SNES9X_FXPAK_PORT to a TCP port number before starting
-  snes9x.
+  snes9x. SNES9X_FXPAK_SD_ROOT names the folder served as the SD card for the
+  filesystem opcodes (sandbox_fs.h); without it they are off.
 \*****************************************************************************/
 
 #ifndef FXPAK_REMEX_H

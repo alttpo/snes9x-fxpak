@@ -70,6 +70,7 @@
 #include "snes9x.h"
 #include "memmap.h"
 #include "fscompat.h"
+#include "sandbox_fs.h"
 
 extern uint8 OpenBus;
 
@@ -171,6 +172,11 @@ struct Params
     /* Writing the .srm file: open/seek/close plus the data at about 2 MB/s. */
     ns_t sd_write_fixed_ns = 30 * MS;
     ns_t sd_write_byte_ns = 500;
+
+    /* Filesystem requests ($61-$6F): SD card latency per request and per byte
+       read or written. Off unless set. */
+    ns_t sd_op_ns = 0;
+    ns_t sd_byte_ns = 0;
 
     /* CMD space (FPGA snescmd block RAM): fpga_set_snescmd_addr (select, 3
        bytes, deselect), then one select/2-3 bytes/deselect per byte. No
@@ -354,7 +360,9 @@ enum remex_status
     REMEX_NO_RESOURCES,
     REMEX_BUSY,
     REMEX_NOT_AVAILABLE,
-    REMEX_IO_ERROR
+    REMEX_IO_ERROR,
+    REMEX_BAD_PATH,
+    REMEX_DISK_FULL
 };
 
 #define REMEX_VERSION          (1)
@@ -378,7 +386,25 @@ enum remex_status
 #define REMEX_OP_WATCH_CLEAR   (0x42)
 #define REMEX_OP_CMD_READ      (0x50)
 #define REMEX_OP_CMD_WRITE     (0x51)
+#define REMEX_OP_FS_INFO       (0x60)
+#define REMEX_OP_FS_FREE       (0x61)
+#define REMEX_OP_FS_STAT       (0x62)
+#define REMEX_OP_FS_MKDIR      (0x63)
+#define REMEX_OP_FS_REMOVE     (0x64)
+#define REMEX_OP_FS_RENAME     (0x65)
+#define REMEX_OP_FS_SETINFO    (0x66)
+#define REMEX_OP_FS_CLOSE_ALL  (0x67)
+#define REMEX_OP_FS_OPEN       (0x68)
+#define REMEX_OP_FS_CLOSE      (0x69)
+#define REMEX_OP_FS_READ       (0x6A)
+#define REMEX_OP_FS_WRITE      (0x6B)
+#define REMEX_OP_FS_TRUNC      (0x6C)
+#define REMEX_OP_FS_CRC        (0x6D)
+#define REMEX_OP_FS_OPENDIR    (0x6E)
+#define REMEX_OP_FS_READDIR    (0x6F)
 #define REMEX_OP_WATCH_EVENT   (0xC0)
+#define REMEX_FEATURE_FS       (0x00000001u)
+#define REMEX_FS_MAX_RECORD    (12 + 3 * 255)
 #define REMEX_CHANNEL_OOB      (0x80)
 
 #define USB_PKT             (64)
@@ -419,6 +445,8 @@ class Device
     explicit Device(uint16_t port) : port(port) {}
 
     bool listen_host();
+    /* Serve the filesystem opcodes from this folder. */
+    bool set_sd_root(const char *dir);
     void run();
     void close_all();
 
@@ -555,6 +583,11 @@ class Device
     void remex_reset();
     void remex_start(const uint8_t *nonce);
     void remex_service();
+
+    /* ---- filesystem ($60-$6F, sandbox_fs) ---- */
+    sandbox_fs::Fs sd;
+    void op_fs(uint8_t op, uint8_t seq, uint16_t len);
+    void remex_fs_result(uint8_t op, uint8_t seq, int r);
 
     /* ---- statistics ---- */
     struct
@@ -1395,7 +1428,8 @@ uint8_t Device::remex_state_flags()
 
 void Device::remex_send_hello(uint8_t seq, const uint8_t *nonce)
 {
-    uint8_t p[16];
+    uint8_t p[20];
+    uint32_t features = sd.enabled() ? REMEX_FEATURE_FS : 0;
     uint32_t fwver = REMEX_FW_VERSION;
     memcpy(p, nonce, 4);
     p[4] = REMEX_VERSION;
@@ -1410,6 +1444,10 @@ void Device::remex_send_hello(uint8_t seq, const uint8_t *nonce)
     p[13] = (fwver >> 24) & 0xFF;
     p[14] = 0;
     p[15] = 0;
+    p[16] = features & 0xFF;
+    p[17] = (features >> 8) & 0xFF;
+    p[18] = (features >> 16) & 0xFF;
+    p[19] = (features >> 24) & 0xFF;
     if (remex_tx_header(REMEX_OP_HELLO, seq, REMEX_OK, sizeof(p)))
         return;
     remex_tx(p, sizeof(p));
@@ -1906,6 +1944,11 @@ void Device::remex_dispatch(uint8_t op, uint8_t seq, uint16_t len)
             case REMEX_OP_CMD_WRITE:    op_cmd_write(op, seq, len); return;
             default: break;
         }
+        if (op >= REMEX_OP_FS_INFO && op <= REMEX_OP_FS_READDIR)
+        {
+            op_fs(op, seq, len);
+            return;
+        }
         if ((op & 0xF0) == REMEX_OP_READ)
         {
             if (op == REMEX_OP_READ) op_read_set(op, seq, len);
@@ -1935,6 +1978,8 @@ void Device::remex_reset()
     remex_watcher_count = 0;
     memset(remex_sets, 0, sizeof(remex_sets));
     memset(remex_watchers, 0, sizeof(remex_watchers));
+    // open files are closed, keeping what was written to them
+    sd.close_all();
     autosave_override = -1;
 }
 
@@ -1959,6 +2004,9 @@ void Device::remex_service()
 
     cdc_poll();
     remex_watch_pass();
+    // while a game runs, at most one filesystem request per pass, so SD
+    // access does not hold up the game loop
+    bool fs_done = false;
     for (int i = 0; i < REMEX_REQS_PER_SERVICE && !remex_abort && !remex_exit; i++)
     {
         if (rx.avail() < sizeof(hdr))
@@ -1967,6 +2015,11 @@ void Device::remex_service()
             if (rx.avail() < sizeof(hdr))
                 break;
         }
+        uint8_t next = rx.buf[rx.tail & (rx.size - 1)];
+        bool fs_op = next > REMEX_OP_FS_INFO && next <= REMEX_OP_FS_READDIR;
+        if (fs_op && fs_done && game_active())
+            break;
+        fs_done |= fs_op;
         rx_read(hdr, sizeof(hdr));
         remex_dispatch(hdr[0], hdr[1], hdr[2] | ((uint16_t)hdr[3] << 8));
         if (!remex_abort && !remex_exit)
@@ -1976,6 +2029,373 @@ void Device::remex_service()
 
     if (remex_abort || remex_exit)
         reset_requested = true;
+}
+
+/*****************************************************************************
+ * filesystem opcodes $60-$6F (REMEX.md section 10), on sandbox_fs
+ *
+ * The request's payload is received whole (at most 64 KiB) and then parsed;
+ * the checks then run in the order of section 10.1: length, availability,
+ * IDs, paths, other arguments.
+ *****************************************************************************/
+
+bool Device::set_sd_root(const char *dir)
+{
+    std::string err;
+    if (!sd.init(dir, err))
+    {
+        logf("filesystem: SNES9X_FXPAK_SD_ROOT=%s: %s; the filesystem is off", dir, err.c_str());
+        return false;
+    }
+    logf("filesystem: serving %s as the SD card", sd.root_path().u8string().c_str());
+    return true;
+}
+
+/* zlib's crc32(crc, buf, len) */
+static uint32_t remex_crc32(uint32_t crc, const uint8_t *p, size_t n)
+{
+    static uint32_t table[256];
+    if (!table[1])
+        for (uint32_t i = 0; i < 256; i++)
+        {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+    crc = ~crc;
+    while (n--)
+        crc = table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+    return ~crc;
+}
+
+/* A request's payload, read field by field. */
+struct FsReq
+{
+    const uint8_t *p;
+    uint32_t n;
+    bool bad = false;
+
+    bool take(uint32_t k) { if (bad || n < k) { bad = true; return false; } return true; }
+    uint8_t u8() { if (!take(1)) return 0; n--; return *p++; }
+    uint16_t u16() { if (!take(2)) return 0; uint16_t v = p[0] | (p[1] << 8); p += 2; n -= 2; return v; }
+    uint32_t u32()
+    {
+        if (!take(4)) return 0;
+        uint32_t v = p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+        p += 4; n -= 4;
+        return v;
+    }
+    /* path_len u16, then the bytes */
+    void path(const uint8_t *&s, uint16_t &len)
+    {
+        len = u16();
+        if (!take(len)) return;
+        s = p;
+        p += len; n -= len;
+    }
+    bool end() const { return !bad && n == 0; }
+};
+
+static void put16(uint8_t *b, uint16_t v) { b[0] = v & 0xFF; b[1] = v >> 8; }
+static void put32(uint8_t *b, uint32_t v) { b[0] = v & 0xFF; b[1] = (v >> 8) & 0xFF; b[2] = (v >> 16) & 0xFF; b[3] = v >> 24; }
+
+static void put_entry(std::vector<uint8_t> &out, const sandbox_fs::Entry &e)
+{
+    size_t at = out.size();
+    out.resize(at + 12);
+    put32(&out[at], e.size);
+    put16(&out[at + 4], e.fdate);
+    put16(&out[at + 6], e.ftime);
+    out[at + 8] = e.attr;
+    out[at + 9] = 0; // an emulated device has no 8.3 names
+    put16(&out[at + 10], (uint16_t)e.name.size());
+    out.insert(out.end(), e.name.begin(), e.name.end());
+}
+
+void Device::remex_fs_result(uint8_t op, uint8_t seq, int r)
+{
+    if (r == sandbox_fs::FR_OK)
+        remex_reply(op, seq, REMEX_OK);
+    else if (r == sandbox_fs::RES_BAD_PATH)
+        remex_reply(op, seq, REMEX_BAD_PATH);
+    else
+        remex_reply_u8(op, seq, REMEX_IO_ERROR, (uint8_t)r);
+}
+
+void Device::op_fs(uint8_t op, uint8_t seq, uint16_t len)
+{
+    using namespace sandbox_fs;
+
+    if (!sd.enabled())
+    {
+        remex_fail(op, seq, len, REMEX_NOT_AVAILABLE);
+        return;
+    }
+    std::vector<uint8_t> pl(len);
+    if (len && remex_rx(pl.data(), len))
+        return;
+    FsReq q{pl.data(), len};
+
+    uint8_t id = 0, flags = 0, mode = 0, attr = 0, mask = 0;
+    uint16_t fdate = 0, ftime = 0, count = 0, plen = 0, plen2 = 0;
+    uint32_t off = 0, size = 0, crc_in = 0;
+    const uint8_t *path = nullptr, *path2 = nullptr, *data = nullptr;
+    uint32_t data_len = 0;
+    switch (op)
+    {
+        case REMEX_OP_FS_INFO: case REMEX_OP_FS_FREE: case REMEX_OP_FS_CLOSE_ALL: break;
+        case REMEX_OP_FS_STAT: case REMEX_OP_FS_REMOVE: q.path(path, plen); break;
+        case REMEX_OP_FS_MKDIR: flags = q.u8(); q.path(path, plen); break;
+        case REMEX_OP_FS_RENAME: flags = q.u8(); q.path(path, plen); q.path(path2, plen2); break;
+        case REMEX_OP_FS_SETINFO:
+            flags = q.u8(); fdate = q.u16(); ftime = q.u16(); attr = q.u8(); mask = q.u8(); q.path(path, plen);
+            break;
+        case REMEX_OP_FS_OPEN: id = q.u8(); mode = q.u8(); q.path(path, plen); break;
+        case REMEX_OP_FS_CLOSE: id = q.u8(); break;
+        case REMEX_OP_FS_READ: id = q.u8(); off = q.u32(); count = q.u16(); break;
+        case REMEX_OP_FS_WRITE:
+            id = q.u8(); flags = q.u8(); off = q.u32();
+            data = q.p; data_len = q.n; q.n = 0;
+            if (data_len < 1 || data_len > MAX_IO)
+                q.bad = true;
+            break;
+        case REMEX_OP_FS_TRUNC: id = q.u8(); size = q.u32(); break;
+        case REMEX_OP_FS_CRC: id = q.u8(); off = q.u32(); size = q.u32(); crc_in = q.u32(); break;
+        case REMEX_OP_FS_OPENDIR: id = q.u8(); q.path(path, plen); break;
+        case REMEX_OP_FS_READDIR: id = q.u8(); count = q.u16(); break;
+    }
+    if (!q.end())
+    {
+        remex_reply(op, seq, REMEX_BAD_LENGTH);
+        return;
+    }
+    // MSU-1 is not emulated: never BUSY; the card is always there
+
+    if (op != REMEX_OP_FS_INFO && op != REMEX_OP_FS_CLOSE_ALL && P.sd_op_ns)
+        mcu_sleep(P.sd_op_ns);
+
+    // handles: existing ones, and new ones for $68/$6E
+    auto file_handle = [&](uint8_t access) -> int {
+        if (id >= MAX_HANDLES) return REMEX_ID_RANGE;
+        if (!sd.in_use(id)) return REMEX_ID_NOT_FOUND;
+        if (sd.is_dir(id) || !(sd.mode(id) & access)) return REMEX_BAD_ARGUMENT;
+        return REMEX_OK;
+    };
+    auto new_handle = [&](bool dir) -> int {
+        if (id >= MAX_HANDLES) return REMEX_ID_RANGE;
+        if (sd.in_use(id)) return REMEX_ID_IN_USE;
+        if (sd.open_count(dir) >= (dir ? MAX_DIRS : MAX_FILES)) return REMEX_NO_RESOURCES;
+        return REMEX_OK;
+    };
+    Path comps, comps2;
+    auto check = [&](const uint8_t *p, uint16_t n, Path &out, bool root_ok) {
+        return check_path(p, n, out) && (root_ok || !out.empty());
+    };
+    int st;
+
+    switch (op)
+    {
+        case REMEX_OP_FS_INFO:
+        {
+            uint8_t b[12];
+            b[0] = MAX_HANDLES;
+            b[1] = MAX_FILES;
+            b[2] = MAX_DIRS;
+            b[3] = 0x01; // card mounted; never MSU-1
+            put16(b + 4, sandbox_fs::MAX_PATH_CHARS);
+            put16(b + 6, MAX_IO);
+            put32(b + 8, MAX_CRC);
+            if (!remex_tx_header(op, seq, REMEX_OK, sizeof(b)))
+                remex_tx(b, sizeof(b));
+            return;
+        }
+        case REMEX_OP_FS_FREE:
+        {
+            uint32_t cb, total, free_c;
+            sd.free_space(cb, total, free_c);
+            uint8_t b[12];
+            put32(b, cb);
+            put32(b + 4, total);
+            put32(b + 8, free_c);
+            if (!remex_tx_header(op, seq, REMEX_OK, sizeof(b)))
+                remex_tx(b, sizeof(b));
+            return;
+        }
+        case REMEX_OP_FS_STAT:
+        {
+            if (!check(path, plen, comps, true)) { remex_reply(op, seq, REMEX_BAD_PATH); return; }
+            Entry e;
+            int r = sd.stat(comps, e);
+            if (r != FR_OK) { remex_fs_result(op, seq, r); return; }
+            std::vector<uint8_t> out;
+            put_entry(out, e);
+            if (!remex_tx_header(op, seq, REMEX_OK, (uint16_t)out.size()))
+                remex_tx(out.data(), (uint32_t)out.size());
+            return;
+        }
+        case REMEX_OP_FS_MKDIR:
+            if (!check(path, plen, comps, false)) { remex_reply(op, seq, REMEX_BAD_PATH); return; }
+            if (flags & ~3) { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
+            remex_fs_result(op, seq, sd.mkdir(comps, flags & 1, flags & 2));
+            return;
+        case REMEX_OP_FS_REMOVE:
+            if (!check(path, plen, comps, false)) { remex_reply(op, seq, REMEX_BAD_PATH); return; }
+            remex_fs_result(op, seq, sd.remove(comps));
+            return;
+        case REMEX_OP_FS_RENAME:
+        {
+            if (!check(path, plen, comps, false) || !check(path2, plen2, comps2, false))
+            {
+                remex_reply(op, seq, REMEX_BAD_PATH);
+                return;
+            }
+            if (flags & ~1) { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
+            // into itself or one of its own subfolders
+            bool inside = comps2.size() > comps.size();
+            for (size_t i = 0; inside && i < comps.size(); i++)
+                inside = name_equal(comps[i], comps2[i]);
+            if (inside) { remex_reply(op, seq, REMEX_BAD_PATH); return; }
+            remex_fs_result(op, seq, sd.rename(comps, comps2, flags & 1));
+            return;
+        }
+        case REMEX_OP_FS_SETINFO:
+            if (!check(path, plen, comps, false)) { remex_reply(op, seq, REMEX_BAD_PATH); return; }
+            if ((flags & ~3) || (mask & ~(AM_RDO | AM_HID | AM_SYS | AM_ARC)))
+            {
+                remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+                return;
+            }
+            remex_fs_result(op, seq, sd.set_info(comps, flags & 1, fdate, ftime, flags & 2, attr, mask));
+            return;
+        case REMEX_OP_FS_CLOSE_ALL:
+            sd.close_all();
+            remex_reply(op, seq, REMEX_OK);
+            return;
+        case REMEX_OP_FS_OPEN:
+        {
+            if ((st = new_handle(false))) { remex_reply(op, seq, st); return; }
+            if (!check(path, plen, comps, false)) { remex_reply(op, seq, REMEX_BAD_PATH); return; }
+            uint8_t disp = (mode >> 2) & 3;
+            if ((mode & 0xF0) || !(mode & 3) || (disp && !(mode & 2)))
+            {
+                remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+                return;
+            }
+            uint32_t fsize;
+            int r = sd.open_file(id, comps, mode, fsize);
+            if (r != FR_OK) { remex_fs_result(op, seq, r); return; }
+            uint8_t b[4];
+            put32(b, fsize);
+            if (!remex_tx_header(op, seq, REMEX_OK, 4))
+                remex_tx(b, 4);
+            return;
+        }
+        case REMEX_OP_FS_CLOSE:
+            if (id >= MAX_HANDLES) { remex_reply(op, seq, REMEX_ID_RANGE); return; }
+            if (!sd.in_use(id)) { remex_reply(op, seq, REMEX_ID_NOT_FOUND); return; }
+            remex_fs_result(op, seq, sd.close(id));
+            return;
+        case REMEX_OP_FS_READ:
+        {
+            if ((st = file_handle(1))) { remex_reply(op, seq, st); return; }
+            if (count == 0 || count > MAX_IO) { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
+            uint8_t buf[MAX_IO];
+            uint32_t got;
+            int r = sd.read(id, off, buf, count, got);
+            if (r != FR_OK) { remex_fs_result(op, seq, r); return; }
+            if (P.sd_byte_ns && got)
+                mcu_sleep(got * P.sd_byte_ns);
+            if (!remex_tx_header(op, seq, REMEX_OK, (uint16_t)got) && got)
+                remex_tx(buf, got);
+            return;
+        }
+        case REMEX_OP_FS_WRITE:
+        {
+            if ((st = file_handle(2))) { remex_reply(op, seq, st); return; }
+            if ((flags & ~1) || off > sd.file_size(id) || (uint64_t)off + data_len > 0xFFFFFFFFu)
+            {
+                remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+                return;
+            }
+            uint32_t put;
+            int r = sd.write(id, off, data, data_len, put);
+            if (P.sd_byte_ns && put)
+                mcu_sleep(put * P.sd_byte_ns);
+            if (r == RES_DISK_FULL)
+            {
+                uint8_t b[2];
+                put16(b, (uint16_t)put);
+                if (!remex_tx_header(op, seq, REMEX_DISK_FULL, 2))
+                    remex_tx(b, 2);
+                return;
+            }
+            if (r == FR_OK && (flags & 1))
+                r = sd.flush(id);
+            remex_fs_result(op, seq, r);
+            return;
+        }
+        case REMEX_OP_FS_TRUNC:
+            if ((st = file_handle(2))) { remex_reply(op, seq, st); return; }
+            if (size > sd.file_size(id)) { remex_reply(op, seq, REMEX_BAD_ARGUMENT); return; }
+            remex_fs_result(op, seq, sd.truncate(id, size));
+            return;
+        case REMEX_OP_FS_CRC:
+        {
+            if ((st = file_handle(1))) { remex_reply(op, seq, st); return; }
+            if (size > MAX_CRC || (uint64_t)off + size > sd.file_size(id))
+            {
+                remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+                return;
+            }
+            uint32_t crc = crc_in;
+            uint8_t buf[MAX_IO];
+            for (uint32_t done = 0; done < size;)
+            {
+                uint32_t got;
+                int r = sd.read(id, off + done, buf, std::min<uint32_t>(size - done, MAX_IO), got);
+                if (r == FR_OK && !got)
+                    r = FR_DISK_ERR; // the file shrank underneath us
+                if (r != FR_OK) { remex_fs_result(op, seq, r); return; }
+                crc = remex_crc32(crc, buf, got);
+                done += got;
+            }
+            if (P.sd_byte_ns && size)
+                mcu_sleep(size * P.sd_byte_ns);
+            uint8_t b[4];
+            put32(b, crc);
+            if (!remex_tx_header(op, seq, REMEX_OK, 4))
+                remex_tx(b, 4);
+            return;
+        }
+        case REMEX_OP_FS_OPENDIR:
+            if ((st = new_handle(true))) { remex_reply(op, seq, st); return; }
+            if (!check(path, plen, comps, true)) { remex_reply(op, seq, REMEX_BAD_PATH); return; }
+            remex_fs_result(op, seq, sd.open_dir(id, comps));
+            return;
+        case REMEX_OP_FS_READDIR:
+        {
+            if (id >= MAX_HANDLES) { remex_reply(op, seq, REMEX_ID_RANGE); return; }
+            if (!sd.in_use(id)) { remex_reply(op, seq, REMEX_ID_NOT_FOUND); return; }
+            if (!sd.is_dir(id) || count < 1 + REMEX_FS_MAX_RECORD)
+            {
+                remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+                return;
+            }
+            std::vector<uint8_t> out(1, 0);
+            const Entry *e;
+            while (out[0] < 255 && sd.dir_peek(id, e) && out.size() + 12 + e->name.size() <= count)
+            {
+                put_entry(out, *e);
+                out[0]++;
+                sd.dir_next(id);
+            }
+            if (!remex_tx_header(op, seq, REMEX_OK, (uint16_t)out.size()))
+                remex_tx(out.data(), (uint32_t)out.size());
+            return;
+        }
+    }
+    remex_reply(op, seq, REMEX_BAD_OPCODE);
 }
 
 /*****************************************************************************
@@ -2067,6 +2487,8 @@ void read_params()
     env_ns("SNES9X_FXPAK_USB_OUT_ALIGN_NS", P.usb_out_align_ns);
     env_ns("SNES9X_FXPAK_CMD_SETUP_NS", P.cmd_setup_ns);
     env_ns("SNES9X_FXPAK_CMD_NS", P.cmd_byte_ns);
+    env_ns("SNES9X_FXPAK_SD_NS", P.sd_op_ns);
+    env_ns("SNES9X_FXPAK_SD_BYTE_NS", P.sd_byte_ns);
     const char *h = getenv("SNES9X_FXPAK_HOOK_HOLDOFF_MS");
     if (h && *h)
         P.hook_holdoff_ns = (ns_t)strtoll(h, nullptr, 10) * MS;
@@ -2189,6 +2611,11 @@ void S9xFxpakInit(void)
         device.reset();
         return;
     }
+    const char *root = getenv("SNES9X_FXPAK_SD_ROOT");
+    if (root && *root)
+        device->set_sd_root(root);
+    else
+        logf("filesystem: off (set SNES9X_FXPAK_SD_ROOT to a folder to serve it as the SD card)");
     logf("timing: %lld ns/byte read, %lld ns/byte write, %lld ns/access, USB %.2f MB/s",
          (long long)P.read_byte_ns, (long long)P.write_byte_ns, (long long)P.access_setup_ns,
          USB_PKT * 1e3 / P.usb_packet_ns);

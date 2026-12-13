@@ -1,0 +1,149 @@
+/*****************************************************************************\
+  The emulated FXPAK's SD card: one folder on the host computer, served with
+  FAT's behaviour, for the Remex filesystem opcodes $60-$6F (the sd2snes
+  firmware's src/REMEX.md, sections 10 and 14.1).
+
+  Containment: every path is checked against the rules of section 10.3, and
+  resolved one component at a time from the root folder. Symbolic links,
+  junctions and other reparse points, and anything that is neither a regular
+  file nor a folder, are treated as missing. The root itself is resolved once,
+  by init(), and may be a link.
+
+  Kept apart from the port of remex.c so that it can be reviewed on its own.
+  Not thread-safe: the device thread is its only user.
+\*****************************************************************************/
+
+#ifndef SANDBOX_FS_H
+#define SANDBOX_FS_H
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace sandbox_fs
+{
+
+/* FRESULT values (section 10.2), and BAD_PATH and DISK_FULL as results */
+enum Result : int
+{
+    FR_OK = 0,
+    FR_DISK_ERR = 1,
+    FR_INT_ERR = 2,
+    FR_NOT_READY = 3,
+    FR_NO_FILE = 4,
+    FR_NO_PATH = 5,
+    FR_INVALID_NAME = 6,
+    FR_DENIED = 7,
+    FR_EXIST = 8,
+    FR_INVALID_OBJECT = 9,
+    FR_WRITE_PROTECTED = 10,
+    FR_NO_FILESYSTEM = 13,
+    FR_LOCKED = 16,
+    FR_TOO_MANY_OPEN_FILES = 18,
+    RES_BAD_PATH = 0x100,
+    RES_DISK_FULL = 0x101,
+};
+
+enum : uint8_t
+{
+    AM_RDO = 0x01,
+    AM_HID = 0x02,
+    AM_SYS = 0x04,
+    AM_DIR = 0x10,
+    AM_ARC = 0x20,
+};
+
+/* limits reported by $60: the FXPAK firmware's */
+const uint8_t MAX_HANDLES = 8;
+const uint8_t MAX_FILES = 2;
+const uint8_t MAX_DIRS = 2;
+const uint16_t MAX_PATH_CHARS = 255;
+const uint16_t MAX_IO = 4096;
+const uint32_t MAX_CRC = 65536;
+const uint32_t CLUSTER_BYTES = 32768;
+
+struct Entry
+{
+    uint32_t size = 0;
+    uint16_t fdate = 0, ftime = 0;
+    uint8_t attr = 0;
+    std::string name; /* UTF-8 */
+};
+
+typedef std::vector<std::string> Path; /* components; empty for "/" */
+
+/* Section 10.3: false if the path breaks the rules. Also rejects Windows
+   device names (CON, NUL, COM1, ...), which an emulated device refuses on
+   every platform. */
+bool check_path(const uint8_t *p, size_t n, Path &out);
+
+/* FAT's case-insensitive comparison under code page 1252. */
+bool name_equal(const std::string &a, const std::string &b);
+
+class Fs
+{
+  public:
+    ~Fs() { close_all(); }
+
+    /* Resolve the root folder once. On failure, err says why. */
+    bool init(const std::string &root, std::string &err);
+    bool enabled() const { return on; }
+    const std::filesystem::path &root_path() const { return root; }
+
+    int stat(const Path &p, Entry &e);
+    int mkdir(const Path &p, bool exist_ok, bool parents);
+    int remove(const Path &p);
+    int rename(const Path &from, const Path &to, bool replace);
+    int set_info(const Path &p, bool set_time, uint16_t fdate, uint16_t ftime, bool set_attr, uint8_t attr, uint8_t mask);
+    void free_space(uint32_t &cluster_bytes, uint32_t &total, uint32_t &free_clusters);
+
+    /* handles: the caller checks IDs and kinds with these first */
+    bool in_use(uint8_t id) const { return id < MAX_HANDLES && handles[id].kind != K_NONE; }
+    bool is_dir(uint8_t id) const { return handles[id].kind == K_DIR; }
+    uint8_t mode(uint8_t id) const { return handles[id].mode; }
+    int open_count(bool dirs) const;
+
+    int open_file(uint8_t id, const Path &p, uint8_t mode, uint32_t &size);
+    int open_dir(uint8_t id, const Path &p);
+    int close(uint8_t id);
+    void close_all();
+
+    uint32_t file_size(uint8_t id) const { return handles[id].size; }
+    int read(uint8_t id, uint32_t offset, uint8_t *buf, uint32_t n, uint32_t &got);
+    /* RES_DISK_FULL with put < n when the host volume fills up */
+    int write(uint8_t id, uint32_t offset, const uint8_t *buf, uint32_t n, uint32_t &put);
+    int flush(uint8_t id);
+    int truncate(uint8_t id, uint32_t size);
+    /* the next entry without consuming it; false at the end */
+    bool dir_peek(uint8_t id, const Entry *&e) const;
+    void dir_next(uint8_t id) { handles[id].next++; }
+
+  private:
+    enum Kind { K_NONE, K_FILE, K_DIR };
+    struct Handle
+    {
+        Kind kind = K_NONE;
+        uint8_t mode = 0;
+        int fd = -1;
+        uint32_t size = 0;
+        bool written = false;
+        std::string key; /* lock key */
+        std::vector<Entry> list;
+        size_t next = 0;
+    };
+
+    bool on = false;
+    std::filesystem::path root;
+    Handle handles[MAX_HANDLES];
+
+    int resolve(const Path &p, size_t count, std::filesystem::path &out, bool &is_dir);
+    int find_child(const std::filesystem::path &dir, const std::string &name, std::filesystem::path &out, bool &is_dir);
+    int lock_state(const std::string &key, int &readers, int &writers) const;
+    bool locked(const std::string &key) const;
+    bool entry_for(const std::filesystem::path &p, const std::string &name, Entry &e);
+};
+
+} // namespace sandbox_fs
+
+#endif

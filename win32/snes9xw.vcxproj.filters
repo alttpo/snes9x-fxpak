@@ -54,6 +54,9 @@
     <ClInclude Include="..\fxpak-remex\fxpak_remex.h">
       <Filter>Emu</Filter>
     </ClInclude>
+    <ClInclude Include="..\fxpak-remex\sandbox_fs.h">
+      <Filter>Emu</Filter>
+    </ClInclude>
     <ClInclude Include="..\statemanager.h">
       <Filter>Emu</Filter>
     </ClInclude>
@@ -807,6 +810,9 @@
       <Filter>GUI</Filter>
     </ClCompile>
     <ClCompile Include="..\fxpak-remex\fxpak_remex.cpp">
+      <Filter>Emu</Filter>
+    </ClCompile>
+    <ClCompile Include="..\fxpak-remex\sandbox_fs.cpp">
       <Filter>Emu</Filter>
     </ClCompile>
   </ItemGroup>

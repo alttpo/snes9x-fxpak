@@ -79,7 +79,8 @@ list(APPEND SOURCES src/gtk_display_driver_opengl.cpp
                     src/gtk_shader_parameters.cpp
                     ../common/video/std_chrono_throttle.cpp
                     ../common/video/std_chrono_throttle.hpp
-                    ../fxpak-remex/fxpak_remex.cpp)
+                    ../fxpak-remex/fxpak_remex.cpp
+                    ../fxpak-remex/sandbox_fs.cpp)
 list(APPEND DEFINES "FXPAK_REMEX")
 list(APPEND INCLUDES ../external/glad/include)
 
