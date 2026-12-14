@@ -478,6 +478,40 @@ struct remex_watcher
     uint8_t skipped; // matching frames skipped since the last event
 };
 
+/* The watched bytes, sampled by the emulator at the end of every scanline
+   (S9xRemexScanline), so that a change the device thread's passes would miss
+   still fires. The firmware evaluates its watchers in a tight loop and sees
+   b hold a value for as little as one pass (tens of microseconds); the device
+   thread here runs a pass about once a millisecond at best, and none while it
+   is busy for longer (the main loop's SRAM checksum for auto-save takes about
+   60 ms with 32 KiB of SRAM), so a value b held for less than that (as
+   ALTTP's $12 = 0 between the end of a busy frame and the next NMI) went
+   unseen. The device fires for a latched change at its next pass, as if the
+   pass had seen it (its reads are then as late as that pass), then evaluates
+   b as it is now. Changes to a matching value latched while one is pending
+   count as skipped. Guarded by bus. */
+struct remex_watch_latch
+{
+    uint32_t b_addr;
+    uint8_t used;
+    uint8_t mask;
+    uint8_t n;
+    uint8_t seen;      // b at the last scanline
+    uint8_t pending;   // b changed to a matching value since the device took the latch
+    uint8_t pending_b; // the latest such value
+    uint8_t extra;     // further such changes since, which the device counts as skipped
+};
+remex_watch_latch watch_latches[REMEX_MAX_WATCHERS];
+std::atomic<int> watch_latch_count{0};
+
+/* the byte at FXPAK address addr now; the caller holds bus */
+static uint8_t latch_read(uint32_t addr)
+{
+    uint32_t len;
+    uint8_t *p = cart_map(addr & 0xFFFFFF, len, false);
+    return p ? *p : 0;
+}
+
 inline uint32_t region_addr(remex_region_t r) { return r & 0xFFFFFF; }
 inline uint16_t region_size(remex_region_t r) { uint16_t s = r >> 24; return s ? s : 256; }
 inline remex_region_t region_decode(const uint8_t *p)
@@ -636,6 +670,8 @@ class Device
     void op_watch_clear(uint8_t op, uint8_t seq, uint16_t len);
     void remex_skip_add(remex_watcher *w, uint32_t n);
     bool remex_watch_fire(uint8_t wid, uint8_t b);
+    void latch_set(uint8_t wid, const remex_watcher *w);
+    bool latch_take(uint8_t wid, bool &pending, uint8_t &pb, uint8_t &extra, uint8_t &now);
     void remex_watch_pass();
     void remex_dispatch(uint8_t op, uint8_t seq, uint16_t len);
     void remex_reset();
@@ -651,6 +687,8 @@ class Device
     struct
     {
         uint64_t host_in = 0, host_out = 0, requests = 0, events = 0, skips = 0;
+        uint64_t latched = 0;     // fires for a change only the scanline latch saw
+        uint64_t host_behind = 0; // fires not sent because the host was behind
     } stats;
     ns_t next_stats = 0;
     void print_stats();
@@ -1930,6 +1968,7 @@ void Device::op_watch_add(uint8_t op, uint8_t seq, uint16_t len)
     // the current value of b does not fire, even if it matches
     w->last = sram_readbyte(b_addr);
     w->used = 1;
+    latch_set(wid, w);
     remex_sets[set].refs++;
     remex_watcher_count++;
     remex_reply(op, seq, REMEX_OK);
@@ -1941,6 +1980,53 @@ void Device::remex_watch_remove(uint8_t wid)
     remex_sets[w->set].refs--;
     w->used = 0;
     remex_watcher_count--;
+    latch_set(wid, nullptr);
+}
+
+/* Starts (w) or stops (nullptr) sampling watcher wid's b every scanline. */
+void Device::latch_set(uint8_t wid, const remex_watcher *w)
+{
+    BusGuard g;
+    if (!g.held)
+        return;
+    remex_watch_latch *l = &watch_latches[wid];
+    bool was = l->used;
+    if (w)
+    {
+        l->b_addr = w->b_addr;
+        l->mask = w->mask;
+        l->n = w->n;
+        l->seen = w->last;
+        l->pending = 0;
+        l->extra = 0;
+        l->used = 1;
+    }
+    else
+        l->used = 0;
+    if (was != (bool)l->used)
+        watch_latch_count.fetch_add(l->used ? 1 : -1);
+}
+
+/* Takes watcher wid's latch, and reads b now, at once: every change of b is
+   then either in what this returns or latched for the next call. Returns
+   false if the latch is not in use. pending tells whether b changed to a
+   matching value (the latest: pb, with extra more) since the last call. */
+bool Device::latch_take(uint8_t wid, bool &pending, uint8_t &pb, uint8_t &extra, uint8_t &now)
+{
+    BusGuard g;
+    if (!g.held)
+        return false;
+    remex_watch_latch *l = &watch_latches[wid];
+    if (!l->used)
+        return false;
+    pending = l->pending;
+    pb = l->pending_b;
+    extra = l->extra;
+    l->pending = 0;
+    l->extra = 0;
+    now = latch_read(l->b_addr);
+    l->seen = now;
+    return true;
 }
 
 void Device::op_watch_remove(uint8_t op, uint8_t seq, uint16_t len)
@@ -1986,6 +2072,7 @@ bool Device::remex_watch_fire(uint8_t wid, uint8_t b)
     // skip rather than block when the host is behind
     if (tx.space() < tx.size / 2)
     {
+        stats.host_behind++;
         remex_skip_add(w, 1);
         return false;
     }
@@ -2040,6 +2127,20 @@ void Device::remex_watch_pass()
         if (!w->used)
             continue;
 
+        // first a change to a matching value that b held for less than a
+        // pass (see remex_watch_latch), then b as it is now:
+        bool pending = false, latched;
+        uint8_t pb = 0, extra = 0, now = 0;
+        latched = latch_take(i, pending, pb, extra, now);
+        if (pending)
+        {
+            remex_skip_add(w, remex_watch_passed(w, w->last, pb) + extra);
+            w->last = pb;
+            if (now != pb)
+                stats.latched++; // the pass would not have seen this change
+            remex_watch_fire(i, pb);
+        }
+
         for (j = 0; j < cached && cache_addr[j] != w->b_addr; j++)
             ;
         sync();
@@ -2054,7 +2155,9 @@ void Device::remex_watch_pass()
             cache_time[j] = vclock;
             cache_val[j] = sram_readbyte(w->b_addr);
         }
-        uint8_t b = cache_val[j];
+        // the latch's read of b is the newer one, and the one that the latch
+        // continues from:
+        uint8_t b = latched ? now : cache_val[j];
 
         if (b == w->last)
             continue;
@@ -2136,6 +2239,11 @@ void Device::remex_reset()
     remex_pool_used = 0;
     remex_watcher_count = 0;
     memset(remex_sets, 0, sizeof(remex_sets));
+    for (uint8_t i = 0; i < REMEX_MAX_WATCHERS; i++)
+    {
+        if (remex_watchers[i].used)
+            latch_set(i, nullptr);
+    }
     memset(remex_watchers, 0, sizeof(remex_watchers));
     // open files are closed, keeping what was written to them
     sd.close_all();
@@ -2736,12 +2844,14 @@ void Device::op_fs(uint8_t op, uint8_t seq, uint16_t len)
 
 void Device::print_stats()
 {
-    static uint64_t last_in = 0, last_out = 0, last_ev = 0, last_sk = 0, last_rq = 0;
+    static uint64_t last_in = 0, last_out = 0, last_ev = 0, last_sk = 0, last_rq = 0, last_la = 0, last_hb = 0;
     double secs = P.stats_interval_ns / 1e9;
-    logf("stats: host->dev %.1f KB/s, dev->host %.1f KB/s, %.0f req/s, %.1f events/s, %llu skipped",
+    logf("stats: host->dev %.1f KB/s, dev->host %.1f KB/s, %.0f req/s, %.1f events/s (%.1f/s latched), %llu skipped (%llu host behind)",
          (stats.host_in - last_in) / secs / 1000, (stats.host_out - last_out) / secs / 1000,
-         (stats.requests - last_rq) / secs, (stats.events - last_ev) / secs,
-         (unsigned long long)(stats.skips - last_sk));
+         (stats.requests - last_rq) / secs, (stats.events - last_ev) / secs, (stats.latched - last_la) / secs,
+         (unsigned long long)(stats.skips - last_sk), (unsigned long long)(stats.host_behind - last_hb));
+    last_la = stats.latched;
+    last_hb = stats.host_behind;
     last_in = stats.host_in;
     last_out = stats.host_out;
     last_ev = stats.events;
@@ -3116,6 +3226,27 @@ void S9xRemexResetSlow(void)
 
 void S9xRemexScanlineSlow(int32 master_cycles)
 {
+    // sample the watched bytes (see remex_watch_latch); the emulator holds bus
+    if (watch_latch_count.load(std::memory_order_relaxed))
+    {
+        for (uint8_t i = 0; i < REMEX_MAX_WATCHERS; i++)
+        {
+            remex_watch_latch *l = &watch_latches[i];
+            if (!l->used)
+                continue;
+            uint8_t b = latch_read(l->b_addr);
+            if (b == l->seen)
+                continue;
+            l->seen = b;
+            if ((b & l->mask) != l->n)
+                continue;
+            if (l->pending && l->extra < 255)
+                l->extra++;
+            l->pending = 1;
+            l->pending_b = b;
+        }
+    }
+
     const double master_hz = Settings.PAL ? 21281370.0 : 21477272.0;
     emu_ns += master_cycles * 1e9 / master_hz;
 
