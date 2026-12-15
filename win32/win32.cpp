@@ -25,11 +25,14 @@
 #include "wlanguage.h"
 
 #include <shlwapi.h>
+#include <shlobj.h>
+#include <string>
 #include <direct.h>
 
 #include <io.h>
 
 #include <math.h>
+#include "../fxpak/fxpak.h"
 
 struct SJoyState Joystick [16];
 uint32 joypads [8];
@@ -807,6 +810,27 @@ void S9xDetectJoypads()
                                               sizeof( JOYCAPS)) == JOYERR_NOERROR;
 }
 
+/* The emulated FXPAK's SD card folder: fxpak-sd in snes9x's own folder, as
+   its other files, or in %APPDATA%\Snes9x when that folder cannot be
+   written (such as under Program Files). The device creates it. */
+static std::string FxpakSDCardFolder()
+{
+	std::wstring dir = std::wstring(S9xGetDirectoryT(DEFAULT_DIR)) + L"\\fxpak-sd";
+	DWORD a = GetFileAttributesW(dir.c_str());
+	if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
+		return std::string(WideToUtf8(dir.c_str()));
+	// can it be made there? (removed again: the device makes it when it runs)
+	if (CreateDirectoryW(dir.c_str(), NULL))
+	{
+		RemoveDirectoryW(dir.c_str());
+		return std::string(WideToUtf8(dir.c_str()));
+	}
+	wchar_t appdata[MAX_PATH];
+	if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, SHGFP_TYPE_CURRENT, appdata)))
+		dir = std::wstring(appdata) + L"\\Snes9x\\fxpak-sd";
+	return std::string(WideToUtf8(dir.c_str()));
+}
+
 void InitSnes9x( void)
 {
 #ifdef DEBUGGER
@@ -827,6 +851,12 @@ void InitSnes9x( void)
 //#endif
 	S9xCustomDisplayString = S9xWinDisplayString;
     Memory.Init();
+
+    // emulated FXPAK device on 127.0.0.1, port 24940 by default, with
+    // its SD card in snes9x's folder or in %APPDATA%\Snes9x
+    S9xFxpakSetPort(GUI.FxpakPort <= 65535 ? (uint16)GUI.FxpakPort : S9X_FXPAK_DEFAULT_PORT);
+    S9xFxpakSetSDCard(FxpakSDCardFolder().c_str(), GUI.FxpakSDCapacityMiB);
+    S9xFxpakInit();
 
 	extern void S9xPostRomInit();
 	Memory.PostRomInitFunc = S9xPostRomInit;

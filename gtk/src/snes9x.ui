@@ -1547,6 +1547,16 @@
                       </object>
                     </child>
                     <child>
+                      <object class="GtkMenuItem" id="fxpak_sd_item">
+                        <property name="visible">False</property>
+                        <property name="no_show_all">True</property>
+                        <property name="can_focus">False</property>
+                        <property name="tooltip_text" translatable="yes">Show the emulated FXPAK's SD card folder, to copy ROMs in</property>
+                        <property name="label" translatable="yes">Open FXPAK _SD Card Folder</property>
+                        <property name="use_underline">True</property>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkSeparatorMenuItem" id="separatormenuitem2">
                         <property name="visible">True</property>
                         <property name="can_focus">False</property>

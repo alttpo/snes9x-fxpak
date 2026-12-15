@@ -51,11 +51,14 @@ class Snes9xWindow : public GtkBuilderWindow
     void load_state_dialog();
     void configure_widgets();
     void save_spc_dialog();
-    bool try_open_rom(const std::string &filename);
+    /* Open a ROM as File > Open ROM Image does. report_errors false: no
+       dialog if it fails (for the FXPAK device's BOOT command). */
+    bool try_open_rom(const std::string &filename, bool report_errors = true);
     std::string open_movie_dialog(bool readonly);
     void movie_seek_dialog();
     void open_multicart_dialog();
     void show_rom_info();
+    void open_fxpak_sd_folder();
 
     /* GTK-base-related functions */
     void show();

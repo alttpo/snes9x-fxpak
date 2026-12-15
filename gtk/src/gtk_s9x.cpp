@@ -27,6 +27,7 @@
 #include "memmap.h"
 #include "ppu.h"
 #include "fmt/format.h"
+#include "fxpak/fxpak.h"
 
 static void check_pointer_timer();
 static bool idle_func();
@@ -76,6 +77,20 @@ int main(int argc, char *argv[])
 
     if (!Memory.Init() || !S9xInitAPU())
         exit(3);
+
+    // emulated FXPAK device on 127.0.0.1, port 24940 by default, with
+    // its SD card in the config folder. The host's reset and boot requests
+    // run from idle_func, once the window exists: as the Reset and Open ROM
+    // Image menu commands.
+    static const S9xFxpakFrontend fxpak_frontend = {
+        [] { S9xSoftReset(); },
+        [](const char *path) -> bool { return top_level->try_open_rom(path, false); },
+        nullptr,
+    };
+    S9xFxpakSetFrontend(&fxpak_frontend);
+    S9xFxpakSetPort((uint16)gui_config->fxpak_port);
+    S9xFxpakSetSDCard((get_config_dir() + "/fxpak-sd").c_str(), gui_config->fxpak_sd_capacity_mib);
+    S9xFxpakInit();
 
     top_level = new Snes9xWindow(gui_config);
 #ifdef GDK_WINDOWING_X11
@@ -340,7 +355,9 @@ static void game_loop()
         else
             Settings.Mute &= ~0x80;
 
+        S9xFxpakEnterMainLoop();
         S9xMainLoop();
+        S9xFxpakLeaveMainLoop();
 
         S9xNetplayPop();
     }
@@ -350,6 +367,7 @@ static bool idle_func()
 {
     check_pointer_timer();
     S9xProcessEvents(true);
+    S9xFxpakPoll();
 
     if (Settings.Paused)
     {

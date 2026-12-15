@@ -78,7 +78,10 @@ list(APPEND SOURCES src/gtk_display_driver_opengl.cpp
                     ../external/glad/src/gl.c
                     src/gtk_shader_parameters.cpp
                     ../common/video/std_chrono_throttle.cpp
-                    ../common/video/std_chrono_throttle.hpp)
+                    ../common/video/std_chrono_throttle.hpp
+                    ../fxpak/fxpak.cpp
+                    ../fxpak/sandbox_fs.cpp)
+list(APPEND DEFINES "FXPAK_SUPPORT")
 list(APPEND INCLUDES ../external/glad/include)
 
 if(USE_SLANG)
@@ -385,7 +388,7 @@ add_executable(sourcify src/sourcify.c)
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gtk_snes9x_ui.cpp
     COMMAND sourcify ${CMAKE_CURRENT_SOURCE_DIR}/src/snes9x.ui ${CMAKE_CURRENT_BINARY_DIR}/gtk_snes9x_ui.cpp snes9x_ui
-    DEPENDS sourcify)
+    DEPENDS sourcify ${CMAKE_CURRENT_SOURCE_DIR}/src/snes9x.ui)
 
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/mini_icon.cpp

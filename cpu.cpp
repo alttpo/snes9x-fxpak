@@ -13,6 +13,7 @@
 #include "srtc.h"
 #include "snapshot.h"
 #include "cheats.h"
+#include "fxpak/fxpak.h"
 #ifdef DEBUGGER
 #include "debug.h"
 #endif
@@ -97,6 +98,7 @@ static void S9xSoftResetCPU (void)
 void S9xReset (void)
 {
 	S9xResetSaveTimer(FALSE);
+	S9xFxpakReset();
 
 	memset(Memory.RAM, 0x55, sizeof(Memory.RAM));
 	memset(Memory.VRAM, 0x00, sizeof(Memory.VRAM));
@@ -134,6 +136,7 @@ void S9xReset (void)
 void S9xSoftReset (void)
 {
 	S9xResetSaveTimer(FALSE);
+	S9xFxpakReset();
 
 	memset(Memory.FillRAM, 0, 0x8000);
 

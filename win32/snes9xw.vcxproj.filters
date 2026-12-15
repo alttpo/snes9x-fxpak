@@ -51,6 +51,12 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\fxpak\fxpak.h">
+      <Filter>Emu</Filter>
+    </ClInclude>
+    <ClInclude Include="..\fxpak\sandbox_fs.h">
+      <Filter>Emu</Filter>
+    </ClInclude>
     <ClInclude Include="..\statemanager.h">
       <Filter>Emu</Filter>
     </ClInclude>
@@ -802,6 +808,12 @@
     </ClCompile>
     <ClCompile Include="CCheatGroupDialog.cpp">
       <Filter>GUI</Filter>
+    </ClCompile>
+    <ClCompile Include="..\fxpak\fxpak.cpp">
+      <Filter>Emu</Filter>
+    </ClCompile>
+    <ClCompile Include="..\fxpak\sandbox_fs.cpp">
+      <Filter>Emu</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

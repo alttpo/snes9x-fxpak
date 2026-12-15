@@ -12,6 +12,7 @@
 #include "fxemu.h"
 #include "snapshot.h"
 #include "movie.h"
+#include "fxpak/fxpak.h"
 #ifdef DEBUGGER
 #include "debug.h"
 #include "missing.h"
@@ -294,6 +295,8 @@ void S9xDoHEventProcessing (void)
 				CPU.Cycles -= Timings.H_Max;
 			}
 
+			S9xFxpakScanline(Timings.H_Max);
+
 			CPU.V_Counter++;
 
 			// V ranges from 0 to Timings.V_Max - 1. On overclock, we go past that.
@@ -350,6 +353,8 @@ void S9xDoHEventProcessing (void)
 
 			if (CPU.V_Counter == PPU.ScreenHeight + FIRST_VISIBLE_LINE)	// VBlank starts from V=225(240).
 			{
+				// rendering and throttling do not touch cart memory
+				S9xFxpakLeaveMainLoop();
 				S9xEndScreenRefresh();
 				#ifdef DEBUGGER
 					if (!(CPU.Flags & FRAME_ADVANCE_FLAG))
@@ -357,6 +362,7 @@ void S9xDoHEventProcessing (void)
 				{
 					S9xSyncSpeed();
 				}
+				S9xFxpakEnterMainLoop();
 
 				CPU.Flags |= SCAN_KEYS_FLAG;
 

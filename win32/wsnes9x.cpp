@@ -48,6 +48,7 @@
 #include "../controls.h"
 #include "../conffile.h"
 #include "../statemanager.h"
+#include "../fxpak/fxpak.h"
 #include "AVIOutput.h"
 #include "InputCustom.h"
 #include <vector>
@@ -480,6 +481,27 @@ static void CheckMenuStates ();
 static void ResetFrameTimer ();
 static bool LoadROM (const TCHAR *filename, const TCHAR *filename2 = NULL);
 static bool LoadROMMulti (const TCHAR *filename, const TCHAR *filename2);
+
+/* the FXPAK host's reset and boot requests (fxpak/), run on this thread
+   by S9xFxpakPoll in the message loop */
+static void FxpakReset()
+{
+	SendMessage(GUI.hWnd, WM_COMMAND, (WPARAM)(ID_FILE_RESET), (LPARAM)(NULL));
+}
+
+static bool FxpakOpenROM(const char *path)
+{
+	return LoadROM(Utf8ToWide(path));
+}
+
+static void FxpakWake()
+{
+	// GetMessage returns, and the loop polls
+	PostMessage(GUI.hWnd, WM_NULL, 0, 0);
+}
+
+static const S9xFxpakFrontend FxpakFrontend = { FxpakReset, FxpakOpenROM, FxpakWake };
+
 bool8 S9xLoadROMImage (const TCHAR *string);
 #ifdef NETPLAY_SUPPORT
 static void EnableServer (bool8 enable);
@@ -2364,6 +2386,15 @@ LRESULT CALLBACK WinProc(
 			DialogBox(g_hInst, MAKEINTRESOURCE(IDD_ROM_INFO), hWnd, DlgInfoProc);
 			RestoreSNESDisplay ();
 			break;
+		case ID_FILE_FXPAK_SD_FOLDER:
+			if (*S9xFxpakSDFolder())
+			{
+				// the card is made when the FXPAK device starts; with it off, make it here
+				Utf8ToWide folder(S9xFxpakSDFolder());
+				SHCreateDirectoryExW(NULL, folder, NULL);
+				ShellExecuteW(hWnd, L"open", folder, NULL, NULL, SW_SHOWNORMAL);
+			}
+			break;
 		default:
 			if ((wParam & 0xffff) >= 0xFF00)
 			{
@@ -3361,6 +3392,9 @@ int WINAPI WinMain(
 	RestoreMainWinPos();
 
 	void InitSnes9x (void);
+	// the FXPAK host's reset and boot requests: set before InitSnes9x starts
+	// the device, run by S9xFxpakPoll in the message loop below
+	S9xFxpakSetFrontend(&FxpakFrontend);
 	InitSnes9x ();
 
 	if(GUI.FullScreen) {
@@ -3414,6 +3448,10 @@ int WINAPI WinMain(
 	S9xUnmapAllControls();
 	S9xSetupDefaultKeymap();
 
+	// the FXPAK SD card: File > Open FXPAK SD Card Folder
+	if (*S9xFxpakSDFolder())
+		InsertMenu(GUI.hMenu, IDM_ROM_INFO, MF_BYCOMMAND | MF_STRING, ID_FILE_FXPAK_SD_FOLDER, TEXT("Open FXPAK SD Card Folder"));
+
 	DWORD lastTime = timeGetTime();
 
     MSG msg;
@@ -3435,6 +3473,8 @@ int WINAPI WinMain(
                 TranslateMessage (&msg);
                 DispatchMessage (&msg);
             }
+
+			S9xFxpakPoll();
 
 			S9xSetSoundMute(GUI.Mute || Settings.ForcedPause || (Settings.Paused && (!Settings.FrameAdvance || GUI.FAMute)));
         }
@@ -3506,7 +3546,10 @@ int WINAPI WinMain(
 				}
 			}
 
+			S9xFxpakPoll();
+			S9xFxpakEnterMainLoop();
 			S9xMainLoop();
+			S9xFxpakLeaveMainLoop();
 			GUI.FrameCount++;
 			if (GUI.CursorTimer)
 			{
@@ -3560,6 +3603,7 @@ loop_exit:
     WinSaveConfigFile ();
 	WinCleanupConfigData();
 
+	S9xFxpakDeinit();
 	Memory.Deinit();
 
 	ClearExts();

@@ -31,6 +31,7 @@
 
 #include "fmt/format.h"
 #include <utility>
+#include <filesystem>
 
 #include "snes9x.h"
 #include "controls.h"
@@ -40,6 +41,7 @@
 #include "cpuexec.h"
 #include "snapshot.h"
 #include "netplay.h"
+#include "fxpak/fxpak.h"
 
 static Glib::RefPtr<Gtk::FileFilter> get_save_states_file_filter()
 {
@@ -248,6 +250,12 @@ void Snes9xWindow::connect_signals()
 
     get_object<Gtk::MenuItem>("rom_info_item")->signal_activate().connect([&] {
         show_rom_info();
+    });
+
+    // the FXPAK SD card folder
+    get_object<Gtk::MenuItem>("fxpak_sd_item")->set_visible(*S9xFxpakSDFolder() != '\0');
+    get_object<Gtk::MenuItem>("fxpak_sd_item")->signal_activate().connect([&] {
+        open_fxpak_sd_folder();
     });
 
     get_object<Gtk::MenuItem>("sync_clients_item")->signal_activate().connect([&] {
@@ -684,7 +692,7 @@ std::string Snes9xWindow::open_rom_dialog(bool run)
     return filename;
 }
 
-bool Snes9xWindow::try_open_rom(const std::string &filename)
+bool Snes9xWindow::try_open_rom(const std::string &filename, bool report_errors)
 {
     pause_from_focus_change();
 
@@ -692,9 +700,12 @@ bool Snes9xWindow::try_open_rom(const std::string &filename)
 
     if (S9xOpenROM(filename.c_str()))
     {
-        std::string message = _("Couldn't load file: ") + filename;
-        Gtk::MessageDialog msg(*window.get(), message, false, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_CLOSE, true);
-        msg.run();
+        if (report_errors)
+        {
+            std::string message = _("Couldn't load file: ") + filename;
+            Gtk::MessageDialog msg(*window.get(), message, false, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_CLOSE, true);
+            msg.run();
+        }
         unpause_from_focus_change();
         return false;
     }
@@ -834,6 +845,32 @@ void Snes9xWindow::save_spc_dialog()
 void Snes9xWindow::set_menu_item_selected(const char *name)
 {
     get_object<Gtk::CheckMenuItem>(name)->set_active(true);
+}
+
+void Snes9xWindow::open_fxpak_sd_folder()
+{
+    std::string folder = S9xFxpakSDFolder();
+    if (folder.empty())
+        return;
+    // the card is made when the FXPAK device starts; with it off, make it here
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    try
+    {
+#ifdef __APPLE__
+        Glib::spawn_async("", std::vector<std::string>{ "/usr/bin/open", folder });
+#else
+        Gio::AppInfo::launch_default_for_uri(Glib::filename_to_uri(folder));
+#endif
+    }
+    catch (const Glib::Error &e)
+    {
+        auto dialog = Gtk::MessageDialog(*window.get(), _("Could not open the SD card folder"),
+                                         false, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_OK, true);
+        dialog.set_secondary_text(folder + "\n\n" + e.what());
+        dialog.run();
+        dialog.hide();
+    }
 }
 
 void Snes9xWindow::show_rom_info()
