@@ -454,7 +454,9 @@ enum : uint8_t
 
 /* usbext.c */
 #define UX_VERSION          (1)
-#define UX_CAPS             (0x0000000F)
+/* ext_caps (README section 4.1): bits 0, 1 and 3-11, as the firmware's
+   but without bit 12: a host here sends a BREAK by reconnecting */
+#define UX_CAPS             (0x00000FFB)
 #define UX_MAX_WATCHERS     (16)
 #define UX_MAX_REGIONS      (256)
 #define UX_MAX_MULTI        (126)   /* regions per WATCH_GET / WATCH_PUT */
@@ -535,10 +537,13 @@ inline uint32_t multi_max(const uint8_t *c)
     return cmd_short(c) ? UX_MAX_MULTI_S : UX_MAX_MULTI;
 }
 
+/* a WATCH watcher entry: b_space, b_addr u24, k, n, r_space, R */
+const uint32_t UX_WATCHER_SIZE = 8;
+
 /* bytes of a WATCH command past its first block */
 inline uint32_t watch_data_len(const uint8_t *c)
 {
-    uint32_t len = 10 + 6 * (uint32_t)c[7] + 4 * (((uint32_t)c[8] << 8) | c[9]);
+    uint32_t len = 10 + UX_WATCHER_SIZE * (uint32_t)c[7] + 4 * (((uint32_t)c[8] << 8) | c[9]);
     return len > USB_BLOCK_SIZE ? len - USB_BLOCK_SIZE : 0;
 }
 
@@ -557,6 +562,8 @@ inline uint32_t put_data_len(const uint8_t *c)
 struct ux_watcher
 {
     uint32_t b_addr;
+    uint8_t b_space;   /* SPACE_SNES or SPACE_CMD */
+    uint8_t r_space;   /* the regions' space */
     uint32_t total;    /* bytes of region data in an event */
     uint16_t first;    /* index of its first region in ux_reg */
     uint8_t count;
@@ -582,6 +589,7 @@ struct ux_watcher
 struct watch_latch
 {
     uint32_t b_addr;
+    uint8_t b_space;
     uint8_t used;
     uint8_t mask;
     uint8_t n;
@@ -593,9 +601,11 @@ struct watch_latch
 watch_latch watch_latches[UX_MAX_WATCHERS];
 std::atomic<int> watch_latch_count{0};
 
-/* the byte at FXPAK address addr now; the caller holds bus */
-static uint8_t latch_read(uint32_t addr)
+/* the byte at addr in space now; the caller holds bus */
+static uint8_t latch_read(uint8_t space, uint32_t addr)
 {
+    if (space == SPACE_CMD)
+        return snescmd[addr & 0x3FF];
     uint32_t len;
     uint8_t *p = cart_map(addr & 0xFFFFFF, len, false);
     return p ? *p : 0;
@@ -674,6 +684,7 @@ class Device
     void sram_readblock(uint8_t *buf, uint32_t addr, uint16_t n);
     void sram_writeblock(const uint8_t *buf, uint32_t addr, uint16_t n);
     uint8_t sram_readbyte(uint32_t addr);
+    uint8_t read_b(const ux_watcher *w);
     void snescmd_readblock(uint8_t *buf, uint16_t addr, uint16_t n);
     void snescmd_writeblock(const uint8_t *buf, uint16_t addr, uint16_t n);
 
@@ -1314,6 +1325,18 @@ uint8_t Device::sram_readbyte(uint32_t addr)
     mem_copy(&b, addr, 1, false);
     spend(P.access_setup_ns + P.read_byte_ns);
     return b;
+}
+
+/* a watcher's b, from its space */
+uint8_t Device::read_b(const ux_watcher *w)
+{
+    if (w->b_space == SPACE_CMD)
+    {
+        uint8_t b;
+        snescmd_readblock(&b, (uint16_t)w->b_addr, 1);
+        return b;
+    }
+    return sram_readbyte(w->b_addr);
 }
 
 void Device::snescmd_readblock(uint8_t *buf, uint16_t addr, uint16_t n)
@@ -2296,12 +2319,19 @@ void Device::op_info_ext()
     uint8_t *b = rsp_begin();
     uint8_t *rec = b + 24;
     memcpy(b + 16, "USBA-EXT", 8);
+    /* a record per value, each an unsigned big-endian integer: $01 ext_caps
+       (u64; the high half is 0), $02 ext_version, $03 max_watchers,
+       $04 max_regions */
     rec[0] = 0x01;
     rec[1] = 8;
-    put_be(rec + 2, UX_CAPS, 4);
-    rec[6] = UX_VERSION;
-    rec[7] = UX_MAX_WATCHERS;
-    put_be(rec + 8, UX_MAX_REGIONS, 2);
+    put_be(rec + 6, UX_CAPS, 4);
+    rec += 10;
+    rec[0] = 0x02; rec[1] = 1; rec[2] = UX_VERSION;
+    rec += 3;
+    rec[0] = 0x03; rec[1] = 1; rec[2] = UX_MAX_WATCHERS;
+    rec += 3;
+    rec[0] = 0x04; rec[1] = 2;
+    put_be(rec + 2, UX_MAX_REGIONS, 2);
     put_be(b + 256, FXPAK_FWVER, 4);
     strncpy((char *)b + 260, "snes9x " VERSION, 64);
     strncpy((char *)b + 324, FXPAK_DEVICE_NAME, 64);
@@ -2773,7 +2803,7 @@ void Device::op_watch()
 {
     uint32_t W = cmd[7];
     uint32_t N = get_be(cmd + 8, 2);
-    uint32_t head = 10 + 6 * W;
+    uint32_t head = 10 + UX_WATCHER_SIZE * W;
     uint32_t bs = (cmd[6] & FLAG_64BDATA) ? 64 : USB_BLOCK_SIZE;
     uint8_t status = UX_OK;
 
@@ -2804,30 +2834,38 @@ void Device::op_watch()
     {
         uint32_t sum = 0;
         for (uint32_t i = 0; i < N; i++)
-        {
             ux_reg[i] = get_be(ux_raw + 4 * i, 4);
-            if (!reg_valid(ux_reg[i], SPACE_SNES))
-                status = UX_BAD_ARGUMENT;
-        }
         for (uint32_t i = 0; i < W; i++)
         {
-            const uint8_t *e = cmd + 10 + 6 * i;
+            const uint8_t *e = cmd + 10 + UX_WATCHER_SIZE * i;
             ux_watcher *w = &ux_w[i];
-            uint8_t k = e[3];
-            w->b_addr = get_be(e, 3);
+            uint8_t k = e[4];
+            w->b_space = e[0];
+            w->b_addr = get_be(e + 1, 3);
             w->mask = k >= 8 ? 0xFF : (uint8_t)((1 << k) - 1);
-            w->n = e[4];
-            w->count = e[5];
+            w->n = e[5];
+            w->r_space = e[6];
+            w->count = e[7];
             w->first = (uint16_t)sum;
             w->skipped = 0;
             w->total = 0;
             if (k > 8 || (w->n & ~w->mask))
                 status = UX_BAD_ARGUMENT;
+            // b is a region of size 1
+            if (!reg_valid(1u << 24 | w->b_addr, w->b_space))
+                status = UX_BAD_ARGUMENT;
+            if (w->r_space != SPACE_SNES && w->r_space != SPACE_CMD)
+                status = UX_BAD_ARGUMENT;
             sum += w->count;
             if (sum <= N)
             {
                 for (uint32_t j = 0; j < w->count; j++)
-                    w->total += reg_size(ux_reg[w->first + j]);
+                {
+                    uint32_t r = ux_reg[w->first + j];
+                    if (!reg_valid(r, w->r_space))
+                        status = UX_BAD_ARGUMENT;
+                    w->total += reg_size(r);
+                }
             }
         }
         if (sum != N)
@@ -2844,7 +2882,7 @@ void Device::op_watch()
     // the current value of b does not fire, even if it matches
     for (uint32_t i = 0; i < W; i++)
     {
-        ux_w[i].last = sram_readbyte(ux_w[i].b_addr);
+        ux_w[i].last = read_b(&ux_w[i]);
         latch_set((uint8_t)i, &ux_w[i]);
     }
     sync();
@@ -2981,7 +3019,7 @@ void Device::ux_fire(uint8_t wid, uint8_t b)
     for (uint32_t j = 0; j < w->count && !ux_tx_err; j++)
     {
         uint32_t r = ux_reg[w->first + j];
-        rec_mem(SPACE_SNES, reg_addr(r), reg_size(r));
+        rec_mem(w->r_space, reg_addr(r), reg_size(r));
     }
     rec_end();
 }
@@ -2997,6 +3035,7 @@ void Device::latch_set(uint8_t wid, const ux_watcher *w)
     if (w)
     {
         l->b_addr = w->b_addr;
+        l->b_space = w->b_space;
         l->mask = w->mask;
         l->n = w->n;
         l->seen = w->last;
@@ -3027,7 +3066,7 @@ bool Device::latch_take(uint8_t wid, bool &pending, uint8_t &pb, uint8_t &extra,
     extra = l->extra;
     l->pending = 0;
     l->extra = 0;
-    now = latch_read(l->b_addr);
+    now = latch_read(l->b_space, l->b_addr);
     l->seen = now;
     return true;
 }
@@ -3040,7 +3079,7 @@ bool Device::latch_take(uint8_t wid, bool &pending, uint8_t &pb, uint8_t &extra,
    watch_latch). */
 void Device::ux_poll()
 {
-    uint32_t cache_addr[UX_MAX_WATCHERS];
+    uint32_t cache_addr[UX_MAX_WATCHERS]; /* b_space << 24 | b_addr */
     ns_t cache_time[UX_MAX_WATCHERS];
     uint8_t cache_val[UX_MAX_WATCHERS];
     uint8_t cached = 0, j;
@@ -3063,19 +3102,20 @@ void Device::ux_poll()
                 return;
         }
 
-        for (j = 0; j < cached && cache_addr[j] != w->b_addr; j++)
+        uint32_t key = (uint32_t)w->b_space << 24 | w->b_addr;
+        for (j = 0; j < cached && cache_addr[j] != key; j++)
             ;
         sync();
         if (j == cached)
         {
-            cache_addr[cached++] = w->b_addr;
+            cache_addr[cached++] = key;
             cache_time[j] = vclock;
-            cache_val[j] = sram_readbyte(w->b_addr);
+            cache_val[j] = read_b(w);
         }
         else if (vclock - cache_time[j] >= UX_REREAD_NS)
         {
             cache_time[j] = vclock;
-            cache_val[j] = sram_readbyte(w->b_addr);
+            cache_val[j] = read_b(w);
         }
         // the latch's read of b is the newer one, and the one that the latch
         // continues from
@@ -3510,7 +3550,7 @@ void S9xFxpakScanlineSlow(int32 master_cycles)
             watch_latch *l = &watch_latches[i];
             if (!l->used)
                 continue;
-            uint8_t b = latch_read(l->b_addr);
+            uint8_t b = latch_read(l->b_space, l->b_addr);
             if (b == l->seen)
                 continue;
             l->seen = b;

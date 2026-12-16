@@ -139,8 +139,7 @@ class Fxpak:
         """(ext_caps from INFO+EXT, 0 without its marker; the current file from a plain INFO)"""
         r = self.command(OP_INFO, SPACE_SNES)
         recs = ext_records(self.command(OP_INFO, SPACE_SNES, F_EXT)) or {}
-        usb = recs.get(0x01, b"")
-        caps = struct.unpack(">I", usb[0:4])[0] if len(usb) >= 8 else 0
+        caps = ext_int(recs.get(0x01)) or 0
         return caps, r[16:256].split(b"\0")[0].decode("cp1252")
 
     def read_mem(self, addr, size, space=SPACE_SNES):
@@ -193,6 +192,13 @@ def ext_records(r):
             recs.setdefault(r[p], r[p + 2:p + 2 + r[p + 1]])
             p += 2 + r[p + 1]
     return recs
+
+
+def ext_int(p):
+    """An integer record's value (big-endian, 1 to 8 bytes), or None if p is missing or unusable."""
+    if p is None or not 1 <= len(p) <= 8:
+        return None
+    return int.from_bytes(p, "big")
 
 
 failed = False
@@ -263,7 +269,7 @@ def run(snes9x, tmp, serve=False, port=0):
             return log_path
         r = Fxpak(port)
         caps, path = r.info()
-        check("INFO: all four extension capabilities", caps & 0xF == 0xF)
+        check("INFO: the extensions' capabilities ($FFB)", caps & 0xFFB == 0xFFB)
         check(f"INFO: no game, the menu runs ({path!r})", path == MENU)
         check("the virtual SD card folder was created", os.path.isdir(card))
 
