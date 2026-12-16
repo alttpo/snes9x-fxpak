@@ -93,7 +93,7 @@ def make_rom():
 
 OP_GET, OP_PUT, OP_VGET, OP_VPUT, OP_LS, OP_MKDIR, OP_RM, OP_MV = range(8)
 OP_RESET, OP_BOOT, OP_POWER_CYCLE, OP_INFO, OP_MENU_RESET, OP_STREAM, OP_TIME, OP_RESPONSE = range(8, 16)
-OP_STAT, OP_CRC32 = 0x10, 0x11
+OP_CRC, OP_STAT = 0x10, 0x11  # $10 is sd2snes+'s CRC
 SPACE_FILE, SPACE_SNES, SPACE_MSU, SPACE_CMD = 0, 1, 2, 3
 F_EXT = 0x20
 
@@ -136,8 +136,12 @@ class Fxpak:
         self.sock.sendall(data + b"\0" * (n - len(data)))
 
     def info(self):
+        """(ext_caps from INFO+EXT, 0 without its marker; the current file from a plain INFO)"""
         r = self.command(OP_INFO, SPACE_SNES)
-        return struct.unpack(">I", r[12:16])[0], r[16:256].split(b"\0")[0].decode("cp1252")
+        recs = ext_records(self.command(OP_INFO, SPACE_SNES, F_EXT)) or {}
+        usb = recs.get(0x01, b"")
+        caps = struct.unpack(">I", usb[0:4])[0] if len(usb) >= 8 else 0
+        return caps, r[16:256].split(b"\0")[0].decode("cp1252")
 
     def read_mem(self, addr, size, space=SPACE_SNES):
         r = self.command(OP_GET, space, 0, None, size, {256: struct.pack(">I", addr)})
@@ -161,9 +165,34 @@ class Fxpak:
             return None
         return self.read((n + 511) // 512 * 512)[:n] if n else b""
 
-    def crc(self, path, size):
-        r = self.command(OP_CRC32, SPACE_FILE, 0, path, size, {8: struct.pack(">II", 0, 0)})
-        return struct.unpack(">I", r[6:10])[0] if r[5] == 0 else None
+    def crc(self, path):
+        """The file's CRC-32 with $10 CRC, resuming while the device says partial; None on an error."""
+        off, reg = 0, 0
+        while True:
+            r = self.command(OP_CRC, SPACE_FILE, 0, path, 0, {8: struct.pack(">II", off, reg)})
+            if r[5]:
+                return None
+            if r[6]:
+                return struct.unpack(">I", r[24:28])[0] if r[16] == 0 else None
+            if not r[7]:
+                return None
+            off, reg = struct.unpack(">II", r[8:16])
+
+
+def ext_records(r):
+    """The records of an INFO+EXT reply as {tag: payload}, or None without the marker (a plain INFO).
+    Areas 24-251 then 388-511; tag 0 ends an area, as does a record that would run past it."""
+    if r[16:24] != b"USBA-EXT":
+        return None
+    recs = {}
+    for start, end in ((24, 252), (388, 512)):
+        p = start
+        while p < end and r[p] != 0:
+            if p + 2 > end or p + 2 + r[p + 1] > end:
+                break
+            recs.setdefault(r[p], r[p + 2:p + 2 + r[p + 1]])
+            p += 2 + r[p + 1]
+    return recs
 
 
 failed = False
@@ -243,7 +272,7 @@ def run(snes9x, tmp, serve=False, port=0):
         t = time.monotonic()
         st = r.put_file(ROM_PATH, rom)
         check(f"upload the ROM, {len(rom)} bytes ({time.monotonic() - t:.2f} s)", st == OK)
-        check("its CRC-32 on the card matches", r.crc(ROM_PATH, len(rom)) == zlib.crc32(rom))
+        check("its CRC-32 on the card matches", r.crc(ROM_PATH) == zlib.crc32(rom))
         check("the ROM is in the card folder", open(os.path.join(card, "roms", "FXPAK Boot Test.sfc"), "rb").read() == rom)
         sram = b"PRELOADED-SRM".ljust(SRAM_SIZE, b"\x00")
         check("upload its .srm", r.put_file(SRM_PATH, sram) == OK)

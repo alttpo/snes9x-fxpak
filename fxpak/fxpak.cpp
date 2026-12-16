@@ -406,8 +406,8 @@ enum : uint8_t
     OP_STREAM,
     OP_TIME,
     OP_RESPONSE,
-    OP_STAT = 0x10,
-    OP_CRC32,
+    OP_CRC = 0x10, /* sd2snes+'s CRC (its src/filecrc.h), with an optional length */
+    OP_STAT,
     OP_TRUNCATE,
     OP_SETINFO,
     OP_SRAM,
@@ -457,10 +457,15 @@ enum : uint8_t
 #define UX_CAPS             (0x0000000F)
 #define UX_MAX_WATCHERS     (16)
 #define UX_MAX_REGIONS      (256)
-#define UX_MAX_CRC          (65536)
 #define UX_MAX_MULTI        (126)   /* regions per WATCH_GET / WATCH_PUT */
 #define UX_MAX_MULTI_S      (14)    /* the same, in a 64-byte command */
 #define UX_SHORT_CMD        (64)
+/* GET/PUT+EXT offset, U32BE (sd2snes+'s FILEOFF, NB_USB_FILEOFF_AT) */
+#define UX_FILEOFF_AT       (248)
+/* $10 CRC: paths per command, and bytes hashed per command (the firmware
+   reads for about 100 ms) */
+#define UX_CRC_MAX          (16)
+#define UX_CRC_BUDGET       (131072)
 
 #define UX_OK               (0x00)
 #define UX_BAD_ARGUMENT     (0x80)
@@ -717,6 +722,7 @@ class Device
     void legacy_file_out(uint32_t offset, uint32_t size, uint32_t bs);
     void legacy_exe(uint32_t addr, uint32_t size);
     void info_fields(uint8_t *r);
+    void op_info_ext();
     int frontend_call(FeKind kind, const std::string &path);
 
     /* ---- usbext.c ---- */
@@ -730,7 +736,7 @@ class Device
     uint32_t rec_len = 0;
 
     void op_stat();
-    void op_crc32();
+    void op_crc();
     void op_truncate();
     void op_setinfo();
     void op_get_ext();
@@ -1681,6 +1687,11 @@ void Device::handle_cmd()
         ux_session_cmd();
         return;
     }
+    if (op == OP_INFO && (flags & FLAG_EXT))
+    {
+        op_info_ext();
+        return;
+    }
     if (space == SPACE_FILE && (flags & FLAG_EXT))
     {
         switch (op)
@@ -1693,8 +1704,8 @@ void Device::handle_cmd()
     }
     switch (op)
     {
+        case OP_CRC:      op_crc(); return;
         case OP_STAT:     op_stat(); return;
-        case OP_CRC32:    op_crc32(); return;
         case OP_TRUNCATE: op_truncate(); return;
         case OP_SETINFO:  op_setinfo(); return;
         case OP_SRAM:     op_sram(); return;
@@ -2256,7 +2267,7 @@ void Device::legacy_exe(uint32_t addr, uint32_t size)
     snescmd_writeblock(&first, FXPAK_CMD_EXE, 1);
 }
 
-/* INFO: the firmware's fields (usbinterface.h), then the extensions' */
+/* INFO: the firmware's fields (usbinterface.h) */
 void Device::info_fields(uint8_t *r)
 {
     // FPGA features and configuration switches: none
@@ -2274,12 +2285,27 @@ void Device::info_fields(uint8_t *r)
     put_be(r + 256, FXPAK_FWVER, 4);
     strncpy((char *)r + 260, "snes9x " VERSION, 64);
     strncpy((char *)r + 324, FXPAK_DEVICE_NAME, 64);
-    // usbext_info
-    put_be(r + 12, UX_CAPS, 4);
-    r[388] = UX_VERSION;
-    r[389] = UX_MAX_WATCHERS;
-    put_be(r + 390, UX_MAX_REGIONS, 2);
-    put_be(r + 392, UX_MAX_CRC, 4);
+}
+
+/* INFO+EXT (usbext.c op_info_ext): the marker, then records (tag u8, len
+   u8, payload) in two areas, 24-251 and 388-511; tag 0 ends an area. Only
+   record $01, the extensions' capabilities and limits. A plain INFO has the
+   current file name at byte 16. */
+void Device::op_info_ext()
+{
+    uint8_t *b = rsp_begin();
+    uint8_t *rec = b + 24;
+    memcpy(b + 16, "USBA-EXT", 8);
+    rec[0] = 0x01;
+    rec[1] = 8;
+    put_be(rec + 2, UX_CAPS, 4);
+    rec[6] = UX_VERSION;
+    rec[7] = UX_MAX_WATCHERS;
+    put_be(rec + 8, UX_MAX_REGIONS, 2);
+    put_be(b + 256, FXPAK_FWVER, 4);
+    strncpy((char *)b + 260, "snes9x " VERSION, 64);
+    strncpy((char *)b + 324, FXPAK_DEVICE_NAME, 64);
+    rsp_send(UX_OK);
 }
 
 /* Queue a request for the frontend and wait for it, keeping the USB side
@@ -2365,53 +2391,76 @@ void Device::op_stat()
     rsp_send((uint8_t)r);
 }
 
-void Device::op_crc32()
+/* $10 CRC: sizes and CRC-32s of up to 16 files, with a resume point once
+   UX_CRC_BUDGET bytes are hashed. sd2snes+'s layout (its filecrc.h), no key
+   mode; bytes 252-255 are a length for the first path (0 = to its end). */
+void Device::op_crc()
 {
     using namespace sandbox_fs;
-    Path path;
-    int r = cmd_path(256, 256, path);
-    uint32_t offset = get_be(cmd + 8, 4);
-    uint32_t crc = get_be(cmd + 12, 4);
+    uint8_t *b = rsp_begin();
+    uint32_t off = get_be(cmd + 8, 4);
+    // the register is zlib's before the final inversion
+    uint32_t reg = off ? get_be(cmd + 12, 4) : 0xFFFFFFFFu;
     uint32_t length = get_be(cmd + 252, 4);
-    uint32_t fsize = 0;
-    int status;
+    uint32_t budget = UX_CRC_BUDGET, hashed = 0;
+    const uint8_t *p = cmd + 256, *end = cmd + 512;
+    int n = 0;
 
-    if (r == UX_BAD_ARGUMENT || length > UX_MAX_CRC)
-        status = UX_BAD_ARGUMENT;
-    else if (r != FR_OK)
-        status = r;
-    else if ((r = open_read(1, path, fsize)) != FR_OK)
-        status = r;
-    else
+    while (n < UX_CRC_MAX)
     {
-        if ((uint64_t)offset + length > fsize)
-            status = UX_BAD_ARGUMENT;
-        else
+        const uint8_t *z = (const uint8_t *)memchr(p, 0, end - p);
+        if (!z || z == p)
+            break;
+        if (n && !budget)
+            break;
+        uint8_t *e = b + 16 + 12 * n;
+        uint8_t st = 1;
+        Path path;
+        uint32_t size = 0;
+        if (*p == '/' && str_path(std::string((const char *)p, z - p), path) == FR_OK &&
+            open_read(1, path, size) == FR_OK)
         {
-            status = FR_OK;
+            uint32_t stop = size;
+            if (!n && length && off <= size && length < size - off)
+                stop = off + length;
+            st = off > size ? 2 : 0;
             uint8_t buf[MAX_IO];
-            for (uint32_t done = 0; done < length;)
+            while (st == 0 && off < stop)
             {
-                uint32_t k = std::min<uint32_t>(length - done, sizeof(buf)), got = 0;
-                r = sd.read(1, offset + done, buf, k, got);
-                if (r == FR_OK && got != k)
-                    r = FR_INT_ERR;
-                if (r != FR_OK)
+                if (!budget)
                 {
-                    status = fr(r);
+                    b[7] = 1;
+                    put_be(b + 8, off, 4);
+                    put_be(b + 12, reg, 4);
                     break;
                 }
-                crc = fxpak_crc32(crc, buf, got);
-                done += got;
+                uint32_t k = std::min<uint32_t>(std::min<uint32_t>(stop - off, sizeof(buf)), budget), got = 0;
+                if (sd.read(1, off, buf, k, got) != FR_OK || got != k)
+                    st = 2;
+                reg = ~fxpak_crc32(~reg, buf, got);
+                off += got;
+                budget -= std::min(budget, got);
+                hashed += got;
             }
-            sd_time(length);
+            sd.close(1);
+            if (b[7])
+                break;
+            if (st == 0)
+            {
+                put_be(e + 4, size, 4);
+                put_be(e + 8, ~reg, 4);
+            }
         }
-        sd.close(1);
+        e[0] = st;
+        n++;
+        p = z + 1;
+        // a resume offset and a length are the first path's alone
+        off = 0;
+        reg = 0xFFFFFFFFu;
     }
-    uint8_t *b = rsp_begin();
-    if (status == UX_OK)
-        put_be(b + 6, crc, 4);
-    rsp_send((uint8_t)status);
+    sd_time(hashed);
+    b[6] = (uint8_t)n;
+    rsp_send(UX_OK);
 }
 
 void Device::op_truncate()
@@ -2482,7 +2531,7 @@ void Device::op_get_ext()
     using namespace sandbox_fs;
     Path path;
     int r = cmd_path(256, 256, path);
-    uint32_t offset = get_be(cmd + 8, 4);
+    uint32_t offset = get_be(cmd + UX_FILEOFF_AT, 4);
     uint32_t length = get_be(cmd + 252, 4);
     uint32_t bs = (cmd[6] & FLAG_64BDATA) ? 64 : USB_BLOCK_SIZE;
     uint32_t fsize = 0, n = 0;
@@ -2500,7 +2549,7 @@ void Device::op_get_ext()
         {
             open = true;
             if (offset > fsize)
-                status = UX_BAD_ARGUMENT;
+                status = FR_INVALID_PARAMETER; /* as sd2snes+ */
             else
             {
                 n = fsize - offset;
@@ -2532,7 +2581,7 @@ void Device::op_put_ext()
     using namespace sandbox_fs;
     Path path;
     int r = cmd_path(256, 256, path);
-    uint32_t offset = get_be(cmd + 8, 4);
+    uint32_t offset = get_be(cmd + UX_FILEOFF_AT, 4);
     uint32_t size = get_be(cmd + 252, 4);
     uint32_t bs = (cmd[6] & FLAG_64BDATA) ? 64 : USB_BLOCK_SIZE;
     int status;
@@ -2557,7 +2606,7 @@ void Device::op_put_ext()
         if (r != FR_OK)
             status = r;
         else if (offset > e.size)
-            status = UX_BAD_ARGUMENT;
+            status = FR_INVALID_PARAMETER; /* as sd2snes+ */
         else
             status = fr(sd.open_file(0, path, 0x0E, fsize));
     }

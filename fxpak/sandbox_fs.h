@@ -64,6 +64,7 @@ enum Result : int
     FR_NO_FILESYSTEM = 13,
     FR_LOCKED = 16,
     FR_TOO_MANY_OPEN_FILES = 18,
+    FR_INVALID_PARAMETER = 19,
     RES_BAD_PATH = 0x100,
     RES_DISK_FULL = 0x101,
 };
@@ -84,7 +85,6 @@ const uint8_t MAX_FILES = 2;
 const uint8_t MAX_DIRS = 2;
 const uint16_t MAX_PATH_CHARS = 255;
 const uint16_t MAX_IO = 4096;
-const uint32_t MAX_CRC = 65536;
 const uint32_t CLUSTER_BYTES = 32768;
 
 struct Entry
